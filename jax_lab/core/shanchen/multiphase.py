@@ -1564,6 +1564,9 @@ class Multiphase(LBMBase):
         right = self.send_left(field[:1], "x")
         padded = jnp.concatenate((left, field, right), axis=0)
         padded = jnp.pad(padded, ((0, 0),) + ((1, 1),) * (self.dim - 1) + ((0, 0),), mode="wrap")
+        # Materialize the padded field once: otherwise XLA splits the wrap padding into several shifted copies, one per
+        # group of stencil slices that read it
+        padded = jax.lax.optimization_barrier(padded)
         spatial = field.shape[:-1]
 
         weights = np.asarray(weights, dtype=np.float64)
@@ -3109,10 +3112,11 @@ class Multiphase(LBMBase):
         # Loop over all time steps
         timestep = start_step
         while timestep <= t_max:
-            # Steps without host-side events, see advance_quiet_steps
+            # Steps without host-side events, see advance_quiet_steps. return_fpost passed explicitly, as in the step call
+            # below: jit keys on the call signature, and a defaulted argument would compile step a second time
             quiet = quiet_steps(timestep, t_max, self.io_rate, self.print_info_rate, self.checkpoint_rate)
             if quiet:
-                state_tree, timestep = advance_quiet_steps(self, state_tree, timestep, quiet, self.advance, lambda s, t: self.step(s, t)[0])
+                state_tree, timestep = advance_quiet_steps(self, state_tree, timestep, quiet, self.advance, lambda s, t: self.step(s, t, False)[0])
                 continue
             io_flag = self.io_rate > 0 and (timestep % self.io_rate == 0 or timestep == t_max)
             print_iter_flag = self.print_info_rate > 0 and timestep % self.print_info_rate == 0

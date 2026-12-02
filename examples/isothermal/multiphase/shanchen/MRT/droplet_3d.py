@@ -58,7 +58,12 @@ class Droplet3D(MultiphaseMRT):
             return jnp.array(relaxation, dtype=self.precision_policy.compute_dtype)
 
         self.S = [relaxation_matrix(s_0, s_1, s_2, s_plus, s_minus, s_3, s_4)]
-        self.collision_matrix = tree_map(lambda M, S, M_inv: jnp.dot(jnp.dot(M, S), M_inv), self.M, self.S, self.M_inv)
+        self.collision_matrix = tree_map(
+            lambda M, S, M_inv: jnp.dot(jnp.dot(M, S), M_inv),
+            self.M,
+            self.S,
+            self.M_inv,
+        )
         # Rebuild the sparse collision columns for the new S, in the compute precision
         self.collision_terms = [self.sparse_collision_terms(collision_matrix) for collision_matrix in self.collision_matrix]
 
@@ -74,7 +79,11 @@ class Droplet3D(MultiphaseMRT):
         rho = 0.5 * (rho_l + rho_g) - 0.5 * (rho_l - rho_g) * np.tanh(2 * (dist - r) / width)
 
         rho = rho.reshape((self.nx, self.ny, self.nz, 1))
-        rho = self.distributed_array_init((self.nx, self.ny, self.nz, 1), self.precision_policy.compute_dtype, init_val=rho)
+        rho = self.distributed_array_init(
+            (self.nx, self.ny, self.nz, 1),
+            self.precision_policy.compute_dtype,
+            init_val=rho,
+        )
         rho = self.precision_policy.cast_to_output(rho)
         rho_tree.append(rho)
 
@@ -89,7 +98,13 @@ class Droplet3D(MultiphaseMRT):
         p = np.array(kwargs["p_tree"][0][1:-1, 1:-1, 1:-1, :])
         u = np.array(kwargs["u_tree"][0][0, 1:-1, 1:-1, 1:-1, :])
         timestep = kwargs["timestep"]
-        fields = {"p": p[..., 0], "rho": rho[..., 0], "ux": u[..., 0], "uy": u[..., 1], "uz": u[..., 2]}
+        fields = {
+            "p": p[..., 0],
+            "rho": rho[..., 0],
+            "ux": u[..., 0],
+            "uy": u[..., 1],
+            "uz": u[..., 2],
+        }
         offset = 95
         rho_north = rho[self.nx // 2, self.ny // 2 - offset, self.nz // 2, 0]
         rho_south = rho[self.nx // 2, self.ny // 2 + offset, self.nz // 2, 0]

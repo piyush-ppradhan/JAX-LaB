@@ -1,6 +1,7 @@
 import warnings
 from functools import partial
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import device_count, jit
@@ -131,6 +132,13 @@ class BoundaryCondition(object):
         """
         return
 
+    def written_directions(self):
+        """
+        The directions apply may change at each of its nodes, as a (nodes, q) boolean host array, or None when it may
+        change any of them. The boundary passes write back only these populations (see LBMBase._boundary_pass_data).
+        """
+        return None
+
     @partial(jit, static_argnums=(0, 3), inline=True)
     def prepare_populations(self, fout, fin, implementation_step):
         """
@@ -199,8 +207,8 @@ class BoundaryCondition(object):
         # Find imissing, iknown 1-to-1 corresponding indices
         # Note: the "zero" index is used as default value here and won't affect BC computations
         nbd = len(self.indices[0])
-        imissing = np.vstack([np.arange(self.lattice.q, dtype="uint8")] * nbd)
-        iknown = np.vstack([self.lattice.opp_indices] * nbd)
+        imissing = np.tile(np.arange(self.lattice.q, dtype="uint8"), (nbd, 1))
+        iknown = np.tile(np.asarray(self.lattice.opp_indices), (nbd, 1))
         imissing[~boundary_mask] = 0
         iknown[~boundary_mask] = 0
         return imissing, iknown
@@ -275,7 +283,7 @@ class BoundaryCondition(object):
         """
         rho, u = self.precision_policy.cast_to_compute((rho, u))
         c = jnp.array(self.lattice.c, dtype=self.precision_policy.compute_dtype)
-        cu = 3.0 * jnp.dot(u, c)
+        cu = 3.0 * jnp.dot(u, c, precision=jax.lax.Precision.HIGHEST)  # not TF32 (see _neq_extrapolate)
         usqr = 1.5 * jnp.sum(u**2, axis=-1, keepdims=True)
         feq = rho * self.lattice.w * (1.0 + 1.0 * cu + 0.5 * cu**2 - usqr)
 
@@ -1690,6 +1698,48 @@ def _neq_extrapolation_math(fbd, f_nbr, prescribed, imissing, w, c, correction_w
     return fbd
 
 
+def _neq_written_directions(bc):
+    """
+    The directions a non-equilibrium extrapolation writes at each node: those listed in imissing (scattered with
+    .at[bindex, imissing]), which includes the rest direction 0 that pads imissing at the nodes' known directions.
+    """
+    imissing = np.asarray(bc.imissing)
+    written = np.zeros((imissing.shape[0], bc.lattice.q), dtype=bool)
+    written[np.arange(imissing.shape[0])[:, None], imissing] = True
+    return written
+
+
+def _neq_extrapolate(bc, fout, correction_weights=None):
+    """
+    Non-equilibrium extrapolation of bc's nodes, f_i = feq_i(prescribed, u_nbr) + f_nbr,i - feq_i(rho_nbr, u_nbr) in the
+    missing directions, optionally followed by the density correction of ExactNonEquilibriumExtrapolation
+    (correction_weights: the per-direction weights w_NEQ).
+    """
+    if not bc.neighbors_found:
+        bc.find_neighbors()
+        bc.neighbors_found = True
+    bindex = np.arange(len(bc.indices[0]))[:, None]
+    fbd = fout[bc.indices]
+    f_nbr = fout[bc.indices_nbr]
+
+    rho_nbr = jnp.sum(f_nbr, axis=-1, keepdims=True)
+    # Full float32 precision: the default lets GPUs run this product in TF32 (a 10-bit mantissa for the velocity)
+    c = bc.precision_policy.cast_to_compute(bc.lattice.c.T)
+    vel_nbr = jnp.dot(f_nbr, c, precision=jax.lax.Precision.HIGHEST) / rho_nbr
+    feq_nbr = bc.equilibrium(rho_nbr, vel_nbr)
+    feq = bc.equilibrium(bc.prescribed, vel_nbr)
+    fneq_nbr = f_nbr - feq_nbr
+    fbd = fbd.at[bindex, bc.imissing].set(feq[bindex, bc.imissing] + fneq_nbr[bindex, bc.imissing])
+    if correction_weights is not None:
+        # Redistribute the density error over the unknown (imissing) directions only, weighted by w_NEQ, so that the
+        # corrected boundary density matches the prescribed one exactly
+        rho_incorrect = jnp.sum(fbd, axis=-1, keepdims=True)
+        w_missing = correction_weights * bc.imissing_mask
+        beta = w_missing * (bc.prescribed - rho_incorrect) / jnp.sum(w_missing, axis=-1, keepdims=True)
+        fbd = fbd.at[bindex, bc.imissing].set(fbd[bindex, bc.imissing] + beta[bindex, bc.imissing])
+    return fbd
+
+
 class NonEquilibriumExtrapolation(BoundaryCondition):
     """
     Non-equilibrium extrapolation boundary condition.
@@ -1703,6 +1753,8 @@ class NonEquilibriumExtrapolation(BoundaryCondition):
     1. Zhao-Li, G., Chu-Guang, Z. & Bao-Chang, S. Non-equilibrium extrapolation method for velocity and pressure boundary conditions in the lattice
     Boltzmann method. Chinese Phys. 11, 366-374 (2002).
     """
+
+    written_directions = _neq_written_directions
 
     def __init__(self, indices, grid_info, precision_policy, prescribed):
         super().__init__(indices, grid_info, precision_policy)
@@ -1739,23 +1791,7 @@ class NonEquilibriumExtrapolation(BoundaryCondition):
         jax.numpy.ndarray
             The modified output distribution functions after applying the boundary condition.
         """
-        if not self.neighbors_found:
-            self.find_neighbors()
-            self.neighbors_found = True
-
-        nbd = len(self.indices[0])
-        bindex = np.arange(nbd)[:, None]
-        fbd = fout[self.indices]
-        f_nbr = fout[self.indices_nbr]
-
-        rho_nbr = jnp.sum(f_nbr, axis=-1, keepdims=True)
-        vel_nbr = jnp.dot(f_nbr, self.precision_policy.cast_to_compute(self.lattice.c.T)) / rho_nbr
-        feq_nbr = self.equilibrium(rho_nbr, vel_nbr)
-        feq = self.equilibrium(self.prescribed, vel_nbr)
-        fneq_nbr = f_nbr - feq_nbr
-        fbd = fbd.at[bindex, self.imissing].set(feq[bindex, self.imissing] + fneq_nbr[bindex, self.imissing])
-
-        return fbd
+        return _neq_extrapolate(self, fout)
 
 
 class ExactNonEquilibriumExtrapolation(BoundaryCondition):
@@ -1774,6 +1810,8 @@ class ExactNonEquilibriumExtrapolation(BoundaryCondition):
     2. Fei, L., Qin, F., Zhao, J., Derome, D. & Carmeliet, J. Lattice Boltzmann modelling of isothermal two-component evaporation in porous media.
     Journal of Fluid Mechanics 955, A18 (2023).
     """
+
+    written_directions = _neq_written_directions
 
     def __init__(self, indices, grid_info, precision_policy, prescribed, bc_type):
         super().__init__(indices, grid_info, precision_policy)
@@ -1848,29 +1886,7 @@ class ExactNonEquilibriumExtrapolation(BoundaryCondition):
         -------
         (jax.numpy.ndarray): The modified output distribution functions after applying the boundary condition.
         """
-        if not self.neighbors_found:
-            self.find_neighbors()
-            self.neighbors_found = True
-
-        nbd = len(self.indices[0])
-        bindex = np.arange(nbd)[:, None]
-        fbd = fout[self.indices]
-        f_nbr = fout[self.indices_nbr]
-
-        rho_nbr = jnp.sum(f_nbr, axis=-1, keepdims=True)
-        vel_nbr = jnp.dot(f_nbr, self.precision_policy.cast_to_compute(self.lattice.c.T)) / rho_nbr
-        feq_nbr = self.equilibrium(rho_nbr, vel_nbr)
-        feq = self.equilibrium(self.prescribed, vel_nbr)
-        fneq_nbr = f_nbr - feq_nbr
-        fbd = fbd.at[bindex, self.imissing].set(feq[bindex, self.imissing] + fneq_nbr[bindex, self.imissing])
-
-        # Correction step: redistribute the density error over the unknown (imissing) directions only, weighted
-        # by w_NEQ, so that the corrected boundary density matches self.prescribed exactly.
-        rho_incorrect = jnp.sum(fbd, axis=-1, keepdims=True)
-        w_missing = self.w_NEQ * self.imissing_mask
-        beta = w_missing * (self.prescribed - rho_incorrect) / jnp.sum(w_missing, axis=-1, keepdims=True)
-        fbd = fbd.at[bindex, self.imissing].set(fbd[bindex, self.imissing] + beta[bindex, self.imissing])
-        return fbd
+        return _neq_extrapolate(self, fout, self.w_NEQ)
 
 
 NEQ_BC_TYPES = (NonEquilibriumExtrapolation, ExactNonEquilibriumExtrapolation)

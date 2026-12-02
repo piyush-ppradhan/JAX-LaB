@@ -44,7 +44,11 @@ class Droplet3D(MultiphaseCascade):
         rho = 0.5 * (rho_l + rho_g) - 0.5 * (rho_l - rho_g) * np.tanh(2 * (dist - r) / width)
 
         rho = rho.reshape((self.nx, self.ny, self.nz, 1))
-        rho = self.distributed_array_init((self.nx, self.ny, self.nz, 1), self.precision_policy.compute_dtype, init_val=rho)
+        rho = self.distributed_array_init(
+            (self.nx, self.ny, self.nz, 1),
+            self.precision_policy.compute_dtype,
+            init_val=rho,
+        )
         rho = self.precision_policy.cast_to_output(rho)
         rho_tree.append(rho)
 
@@ -61,16 +65,30 @@ class Droplet3D(MultiphaseCascade):
     @partial(jit, static_argnums=(0,))
     def compute_pressure(self, rho_tree, psi_tree, T=None):
         def f(g_kk):
-            return reduce(operator.add, tree_map(lambda _gkk, psi: _gkk * psi, list(g_kk), psi_tree))
+            return reduce(
+                operator.add,
+                tree_map(lambda _gkk, psi: _gkk * psi, list(g_kk), psi_tree),
+            )
 
-        return tree_map(lambda rho, psi, nt: rho / 3 + 1.5 * psi * nt, rho_tree, psi_tree, list(vmap(f, in_axes=(0,))(self.g_kkprime)))
+        return tree_map(
+            lambda rho, psi, nt: rho / 3 + 1.5 * psi * nt,
+            rho_tree,
+            psi_tree,
+            list(vmap(f, in_axes=(0,))(self.g_kkprime)),
+        )
 
     def output_data(self, **kwargs):
         rho = np.array(kwargs["rho_tree"][0][0, ...])
         p = np.array(kwargs["p"][0, ...])
         u = np.array(kwargs["u_tree"][0][0, ...])
         timestep = kwargs["timestep"]
-        fields = {"p": p[..., 0], "rho": rho[..., 0], "ux": u[..., 0], "uy": u[..., 1], "uz": u[..., 2]}
+        fields = {
+            "p": p[..., 0],
+            "rho": rho[..., 0],
+            "ux": u[..., 0],
+            "uy": u[..., 1],
+            "uz": u[..., 2],
+        }
         offset = 45
         rho_north = rho[self.nx // 2, self.ny // 2 - offset, self.nz // 2, 0]
         rho_south = rho[self.nx // 2, self.ny // 2 + offset, self.nz // 2, 0]

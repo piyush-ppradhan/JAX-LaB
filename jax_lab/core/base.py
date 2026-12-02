@@ -1637,27 +1637,97 @@ class LBMBase(object):
             member = (device == d) & ((rows[d][found] == lin) if len(rows[d]) else False)
             return np.where(member, found, m).astype(np.int32)
 
+        # The boundary conditions' node positions in each shard's rows, as sharded (n_devices, k) data: every shard runs the
+        # same code on its own positions (a branch on the shard index would be a runtime conditional on several devices,
+        # which keeps the boundary computation from fusing with the scatters that write it back)
         per_device = None
+        positions = {}
         if generic or bounceback:
-            per_device = []
-            for d in range(n):
-                clones = []
-                for bc in generic:
-                    clone = copy.copy(bc)
-                    for name in index_names:
-                        if getattr(bc, name, None) is not None:
-                            setattr(clone, name, (positions_on(d, getattr(bc, name)),))
-                    clones.append(clone)
-                bounceback_positions = np.concatenate([positions_on(d, bc.indices) for bc in bounceback]) if bounceback else None
-                per_device.append((tuple(clones), bounceback_positions))
-            per_device = tuple(per_device)
+            templates = []
+            for j, bc in enumerate(generic):
+                names = tuple(name for name in index_names if getattr(bc, name, None) is not None)
+                for name in names:
+                    positions[f"{j}_{name}"] = np.stack([positions_on(d, getattr(bc, name)) for d in range(n)])
+                templates.append((bc, names))
+            if bounceback:
+                positions["bounceback"] = np.stack([np.concatenate([positions_on(d, bc.indices) for bc in bounceback]) for d in range(n)])
+            per_device = (tuple(templates), bool(bounceback))
+        if implementation_step == "PostStreaming":
+            written = self._written_slots(generic, rows, general, positions_on, m)
+            if written is not None:
+                index_arrays = self._restrict_slot_writes(index_arrays, written, m)
         arrays = {"rows": {key: self._distribute_local(value, jnp.int32) for key, value in index_arrays.items()}}
+        if positions:
+            arrays["positions"] = {key: self._distribute_local(value, jnp.int32) for key, value in positions.items()}
         if stages:
             arrays["stages"] = self._distribute_stage_arrays(stages, rows, m)
         if constants is not None:
             arrays["constants"] = constants
         static = (implementation_step, tuple(moving), per_device, tuple((kind, formula) for kind, formula, _, _ in stages), m)
         return arrays, static
+
+    def _written_slots(self, generic, rows, general, positions_on, m):
+        """
+        The pull slots a PostStreaming pass can change, as a (n_devices, q, m) boolean host array: every direction of the
+        general rows of the node-local stages, and the directions each row-local boundary condition writes at its own
+        nodes (BoundaryCondition.written_directions). The rows only read (the neighbours of extrapolations) are not
+        written. None (write every slot) when a boundary condition prepares the populations, which may change any row.
+        """
+        if any(type(bc).prepare_populations is not BoundaryCondition.prepare_populations for bc in generic):
+            return None
+        written = np.zeros((self.n_devices, self.q, m + 1), dtype=bool)  # column m: the spare row, never written back
+        for d in range(self.n_devices):
+            if len(general[d]):
+                written[d, :, np.searchsorted(rows[d], general[d])] = True
+        for bc in generic:
+            if bc.implementation_step != "PostStreaming":
+                continue
+            directions = bc.written_directions()
+            for d in range(self.n_devices):
+                position = positions_on(d, bc.indices)
+                if directions is None:
+                    written[d, :, position] = True
+                else:
+                    node, direction = np.nonzero(directions)
+                    written[d, direction, position[node]] = True
+        return written[:, :, :m]
+
+    def _restrict_slot_writes(self, index_arrays, written, m):
+        """
+        Row index arrays (see _row_index_arrays) whose scatters write only the written slots: per direction with any write
+        "write_pos_<i>" (block positions, padded with m) and "write_slot_<i>" (their field slots, padded out of range), and
+        the halo lists "lo_src"/"lo_dst", "hi_src"/"hi_dst" filtered. Directions without writes are not scattered.
+        """
+        n, q = self.n_devices, self.q
+        field_size = int(np.prod(self._local_shape()))
+        arrays = dict(index_arrays)
+        for i in range(q):
+            positions = [np.flatnonzero(written[d, i]) for d in range(n)]
+            width = max(len(p) for p in positions)
+            if width == 0:
+                continue
+            pos = np.full((n, width), m, dtype=np.int32)
+            slot = np.full((n, width), field_size, dtype=np.int32)
+            for d, p in enumerate(positions):
+                pos[d, : len(p)] = p
+                slot[d, : len(p)] = index_arrays["slot"][d, i, p]
+            arrays[f"write_pos_{i}"], arrays[f"write_slot_{i}"] = pos, slot
+        flat = np.concatenate([written.reshape(n, -1), np.zeros((n, 1), dtype=bool)], axis=1)  # q * m: the padding
+        right, left = self._halo_directions()
+        plane = int(np.prod(self._local_shape()[1:]))
+        for name, directions in (("lo", right), ("hi", left)):
+            src, dst = index_arrays[f"{name}_src"], index_arrays[f"{name}_dst"]
+            keep = [np.flatnonzero(flat[d, dst[d]]) for d in range(n)]
+            width = max(1, max(len(k) for k in keep))
+            # Padding as in _row_index_arrays: out of range in the halo plane (dropped) and in the block
+            new_src = np.full((n, width), len(directions) * plane, dtype=np.int32)
+            new_dst = np.full((n, width), q * m, dtype=np.int32)
+            for d, k in enumerate(keep):
+                new_src[d, : len(k)] = src[d, k]
+                new_dst[d, : len(k)] = dst[d, k]
+            arrays[f"{name}_src"], arrays[f"{name}_dst"] = new_src, new_dst
+        arrays["restricted"] = np.zeros((n, 1), dtype=np.int32)
+        return arrays
 
     def _boundary_pass_m(self, target, source, arrays, moving, static):
         """
@@ -1682,13 +1752,21 @@ class LBMBase(object):
             fout, fin = self._gather_own(target.fields, rows), self._gather_slots(source, rows)
         else:
             fout, fin = self._gather_slots(target, rows), self._gather_own(target.fields, rows)
+        # The rows are a small block: kept out of the fusions over the population fields (which read the same fields), whose
+        # layout would otherwise follow the boundary computation
+        fout, fin = jax.lax.optimization_barrier((fout, fin))
         if per_device is not None:
             spare = lambda block: jnp.concatenate([block.T, jnp.zeros((1, self.q), block.dtype)])
-            branches = [
-                partial(self._evaluate_bcs, clones=clones, bounceback=bounceback, implementation_step=implementation_step)
-                for clones, bounceback in per_device
-            ]
-            fout = lax.switch(lax.axis_index("x"), branches, spare(fout), spare(fin))[:m].T
+            templates, has_bounceback = per_device
+            positions = arrays["positions"]
+            clones = []
+            for j, (bc, names) in enumerate(templates):
+                clone = copy.copy(bc)
+                for name in names:
+                    setattr(clone, name, (positions[f"{j}_{name}"][0],))
+                clones.append(clone)
+            bounceback = positions["bounceback"][0] if has_bounceback else None
+            fout = self._evaluate_bcs(spare(fout), spare(fin), clones, bounceback, implementation_step)[:m].T
         if stages:
             fout = self._apply_node_local_stages(fout, fin, stages, arrays["stages"])
         if not postcollision:
@@ -1806,14 +1884,22 @@ class LBMBase(object):
         values written in the same scatters: per direction "field_index"/"field_value" (q, k) and per halo plane
         "<lo|hi>_index"/"<lo|hi>_value" (k,).
         """
-        field_index = [rows["slot"][0][i] for i in range(self.q)] if rows is not None else [None] * self.q
-        field_value = [block[i] for i in range(self.q)] if rows is not None else [None] * self.q
+        if rows is None:
+            field_index = field_value = [None] * self.q
+        elif "restricted" in rows:
+            # Only the slots the boundary conditions can change (see _restrict_slot_writes)
+            written = lambda i: f"write_pos_{i}" in rows
+            field_index = [rows[f"write_slot_{i}"][0] if written(i) else None for i in range(self.q)]
+            field_value = [self._get(block[i], rows[f"write_pos_{i}"][0]) if written(i) else None for i in range(self.q)]
+        else:
+            field_index = [rows["slot"][0][i] for i in range(self.q)]
+            field_value = [block[i] for i in range(self.q)]
         if constants is not None:
             join = lambda a, b: b if a is None else jnp.concatenate([a, b.astype(a.dtype)])
             field_index = [join(a, constants["field_index"][0][i]) for i, a in enumerate(field_index)]
             field_value = [join(a, constants["field_value"][0][i]) for i, a in enumerate(field_value)]
         fields = tuple(
-            f.reshape(-1).at[index].set(value.astype(f.dtype), mode="drop").reshape(f.shape)
+            f if index is None else f.reshape(-1).at[index].set(value.astype(f.dtype), mode="drop").reshape(f.shape)
             for f, index, value in zip(state.fields, field_index, field_value, strict=True)
         )
         halos = []
@@ -2080,10 +2166,11 @@ class LBMBase(object):
         # Loop over all time steps
         timestep = start_step
         while timestep <= t_max:
-            # Steps without host-side events, see advance_quiet_steps
+            # Steps without host-side events, see advance_quiet_steps. return_fpost passed explicitly, as in the step call
+            # below: jit keys on the call signature, and a defaulted argument would compile step a second time
             quiet = quiet_steps(timestep, t_max, self.io_rate, self.print_info_rate, self.checkpoint_rate)
             if quiet:
-                state, timestep = advance_quiet_steps(self, state, timestep, quiet, self.advance, lambda s, t: self.step(s, t)[0])
+                state, timestep = advance_quiet_steps(self, state, timestep, quiet, self.advance, lambda s, t: self.step(s, t, False)[0])
                 continue
             io_flag = self.io_rate > 0 and (timestep % self.io_rate == 0 or timestep == t_max)
             print_iter_flag = self.print_info_rate > 0 and timestep % self.print_info_rate == 0
