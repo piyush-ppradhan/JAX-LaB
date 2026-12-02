@@ -27,6 +27,8 @@ from ..base import (
     LBMBase,
     PopulationState,
     advance_quiet_steps,
+    device_array_jit,
+    method_jit,
     quiet_steps,
     _lattice_dot,
     _lattice_sum,
@@ -253,6 +255,8 @@ class Multiphase(LBMBase):
             self.local_geometric_wetting = self._build_local_geometric_wetting_kernels(scalar_spec)
         self.geometric_wall_correction_data = self._create_geometric_wall_correction_data() if uses_geometric_wetting else [None] * self.n_components
         self._geometric_wall_correction_kernels = self._build_geometric_wall_correction_kernels()
+        # Static wetting walls as dense per-node fields (one masked update); the per-BC scatter data only for the others
+        self.dense_improved_wetting_data = self._make_dense_improved_wetting_data() if uses_improved_wetting else [None] * self.n_components
         self.local_improved_wetting_data = (
             self._make_local_improved_wetting_data()
             if uses_improved_wetting and self.n_devices > 1
@@ -1743,7 +1747,7 @@ class Multiphase(LBMBase):
         """One full-way BounceBack mask (or None) per component (see LBMBase._bounceback_mask_for)."""
         return [self._bounceback_mask_for(BCs) for BCs in self.BCs]
 
-    @partial(jit, static_argnums=(0, 3), inline=True)
+    @partial(method_jit, static_argnums=(0, 3), inline=True)
     def equilibrium(self, rho_tree, u_tree, cast_output=True):
         """
         Compute the equilibrium distribution using density and velocity pytrees.
@@ -2456,11 +2460,61 @@ class Multiphase(LBMBase):
             return value.reshape(count, -1)
         raise ValueError("Wetting parameters must be scalar, per-boundary-node arrays, or full-domain fields.")
 
-    def _make_local_improved_wetting_data(self):
-        """Build static local wetting data per component and boundary condition."""
+    def _make_dense_improved_wetting_data(self):
+        """
+        Improved-virtual-density wall densities of each component as one masked elementwise update, for components whose
+        wetting walls are all static (no BounceBackMoving): rho_wall = rho_ave * scale + offset on mask, with
+        (scale, offset) = (phi, 0) on the wetting branch (theta <= pi / 2) and (1, -delta_rho) otherwise. Later boundary
+        conditions overwrite earlier ones on shared nodes, as the per-BC scatters do, and the values are identical
+        (x * 1 and x + 0 are exact). XLA fuses the update with the average density instead of scattering millions of wall
+        nodes through index arrays. scale and offset are Python floats when uniform over the mask, else sharded fields.
+
+        Returns
+        -------
+        list: Per component, (mask, scale, offset), or None (no wetting walls, or a dynamic one: the per-BC path).
+        """
+        shape = (self.nx, self.ny, 1) if self.dim == 2 else (self.nx, self.ny, self.nz, 1)
+        dtype = np.dtype(self.precision_policy.compute_dtype)
+        right_angle = np.asarray(np.pi / 2, dtype=dtype)
         data_by_component = []
-        for component_bcs in self.BCs:
+        for component_bcs, has_wetting_bc in zip(self.BCs, self._has_wetting_bc, strict=True):
+            walls = [bc for bc in component_bcs if self._is_wetting_boundary_condition(bc) and bc.theta is not None]
+            if not has_wetting_bc or any(bc.is_dynamic for bc in walls):
+                data_by_component.append(None)
+                continue
+            mask = np.zeros(shape, dtype=bool)
+            scale = np.ones(shape, dtype=dtype)
+            offset = np.zeros(shape, dtype=dtype)
+            for bc in walls:
+                indices = np.asarray(self._get_solid_indices(bc), dtype=np.int64).T
+                if len(indices) == 0:
+                    continue
+                theta = self._wetting_parameter_at_indices(bc.theta, indices)[:, 0].astype(dtype)
+                phi = self._wetting_parameter_at_indices(bc.phi, indices)[:, 0].astype(dtype)
+                delta_rho = self._wetting_parameter_at_indices(bc.delta_rho, indices)[:, 0].astype(dtype)
+                wetting = theta <= right_angle
+                node = (*indices.T, 0)
+                mask[node] = True
+                scale[node] = np.where(wetting, phi, 1)
+                offset[node] = np.where(wetting, 0, -delta_rho)
+
+            def field(values, fill):
+                on_mask = values[mask]
+                if on_mask.size == 0 or np.all(on_mask == on_mask[0]):
+                    return float(on_mask[0]) if on_mask.size else fill
+                return self.distributed_array_init(shape, dtype, init_val=values)
+
+            data_by_component.append((self.distributed_array_init(shape, jnp.bool_, init_val=mask), field(scale, 1.0), field(offset, 0.0)))
+        return data_by_component
+
+    def _make_local_improved_wetting_data(self):
+        """Build static local wetting data per component and boundary condition (components without dense data)."""
+        data_by_component = []
+        for component_bcs, dense_data in zip(self.BCs, self.dense_improved_wetting_data, strict=True):
             component_data = []
+            if dense_data is not None:
+                data_by_component.append([None] * len(component_bcs))
+                continue
             for bc in component_bcs:
                 if not self._is_wetting_boundary_condition(bc) or bc.theta is None or bc.is_dynamic:
                     component_data.append(None)
@@ -2482,7 +2536,7 @@ class Multiphase(LBMBase):
             data_by_component.append(component_data)
         return data_by_component
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def compute_average_density(self, rho_tree):
         """
         Compute component densities averaged over neighboring fluid nodes, using the scalar solid mask and the
@@ -2560,12 +2614,18 @@ class Multiphase(LBMBase):
         if self.wetting_formulation == "improved_virtual_density":
             rho_ave_tree = self.compute_average_density(rho_tree)
 
-            def set_contact_angle(rho, rho_ave, BC, local_component_data):
+            def set_contact_angle(rho, rho_ave, BC, local_component_data, dense_data):
                 if self.global_min_max is not None:
                     rho_min, rho_max = self.global_min_max(rho)
                 else:
                     rho_min = jnp.min(rho)
                     rho_max = jnp.max(rho)
+                if dense_data is not None:
+                    # The same wall densities as the per-BC scatters below, as one masked elementwise update that XLA fuses with
+                    # the average density (see _make_dense_improved_wetting_data)
+                    mask, scale, offset = dense_data
+                    wall = rho_ave * scale if isinstance(offset, float) and offset == 0.0 else rho_ave * scale + offset
+                    return jnp.clip(jnp.where(mask, wall, rho), min=rho_min, max=rho_max)
                 for bc_index, bc in enumerate(BC):
                     if isinstance(
                         bc, (BounceBackHalfway, BounceBack, BounceBackMoving, InterpolatedBounceBackBouzidi, InterpolatedBounceBackDifferentiable)
@@ -2585,12 +2645,13 @@ class Multiphase(LBMBase):
                 return rho
 
             return [
-                set_contact_angle(rho, rho_ave, BC, local_component_data) if has_wetting_bc else rho
-                for rho, rho_ave, BC, local_component_data, has_wetting_bc in zip(
+                set_contact_angle(rho, rho_ave, BC, local_component_data, dense_data) if has_wetting_bc else rho
+                for rho, rho_ave, BC, local_component_data, dense_data, has_wetting_bc in zip(
                     rho_tree,
                     rho_ave_tree,
                     self.BCs,
                     self.local_improved_wetting_data,
+                    self.dense_improved_wetting_data,
                     self._has_wetting_bc,
                     strict=True,
                 )
@@ -2614,7 +2675,7 @@ class Multiphase(LBMBase):
 
         return rho_tree
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def collision(self, fin_tree, T=None):
         """
         Apply collision step of LBM. The optional temperature field T is used
@@ -2697,7 +2758,7 @@ class Multiphase(LBMBase):
                 f_tree.append(self.distributed_array_init(shape, self.precision_policy.output_dtype, init_val=self.w))
         return f_tree
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def update_macroscopic(self, f_tree):
         """
         update_macroscopic from base.py extended to pytrees.
@@ -2719,7 +2780,7 @@ class Multiphase(LBMBase):
             u_tree.append(momentum / rho)  # Component velocity
         return rho_tree, u_tree
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def macroscopic_velocity(self, f_tree, rho_tree, T=None):
         """
         macroscopic_velocity computes the velocity and incorporates forces into velocity for Exact Difference Method (EDM) (used for SRT and MRT collision) models
@@ -2744,7 +2805,7 @@ class Multiphase(LBMBase):
         F_tree = self.compute_force(rho_tree, T=T)
         return tree_map(lambda rho, u, F: u + 0.5 * F / rho, rho_tree, u_tree, F_tree)
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def compute_total_density(self, rho_tree):
         """
         Compute the total density using component velocity and density values.
@@ -2759,7 +2820,7 @@ class Multiphase(LBMBase):
         """
         return reduce(operator.add, rho_tree)
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def compute_total_velocity(self, rho_tree, u_tree):
         """
         Compute the total velocity using component velocity and density values.
@@ -2778,7 +2839,7 @@ class Multiphase(LBMBase):
         d = reduce(operator.add, rho_tree)
         return n / d
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def compute_pressure(self, rho_tree, psi_tree=None, T=None):
         """
         Generalized function for computing pressure. By default it uses equation
@@ -2807,7 +2868,7 @@ class Multiphase(LBMBase):
             return self.eos.EOS_thermal(rho_tree, T)
         return self.eos.EOS(rho_tree)
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def compute_total_pressure(self, p_tree, rho_tree=None):
         """
         Compute the total combined pressure from all components.
@@ -2824,7 +2885,7 @@ class Multiphase(LBMBase):
         """
         return reduce(operator.add, p_tree)
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def compute_potential(self, rho_tree, T=None):
         """
         Compute the effective mass (psi) in the decoupled mesh space, which is required for computing interaction forces.
@@ -2849,7 +2910,7 @@ class Multiphase(LBMBase):
         ]
 
     # Compute the force using the effective mass (psi)
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def _compute_force_fields(self, rho_tree, T=None):
         """Return force plus the contact-angle-adjusted effective mass used to construct it."""
         rho_tree = self.apply_contact_angle(rho_tree)
@@ -2865,7 +2926,7 @@ class Multiphase(LBMBase):
         return force_tree, psi_tree
 
     # Compute the force using the effective mass (psi)
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def compute_force(self, rho_tree, T=None):
         """
         Compute the force acting on each component(fluid). This includes fluid-fluid, fluid-solid, and body forces.
@@ -2883,7 +2944,7 @@ class Multiphase(LBMBase):
         force_tree, _ = self._compute_force_fields(rho_tree, T=T)
         return force_tree
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def compute_fluid_fluid_force(self, psi_tree):
         """
         Compute the fluid-fluid interaction force from the effective mass (psi):
@@ -2925,7 +2986,7 @@ class Multiphase(LBMBase):
             force_tree.append(force)
         return force_tree
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def apply_force(self, f_postcollision_tree, feq_tree, rho_tree, u_tree, T=None):
         """
         Modified version of the apply_force defined in LBMBase to account for modified force.
@@ -2980,17 +3041,17 @@ class Multiphase(LBMBase):
         """Boundary data of the time step, one per component (see LBMBase.prepare_streaming)."""
         return [self._streaming_bcs(BCs, mask is not None) for BCs, mask in zip(self.BCs, self.bounceback_mask, strict=True)]
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def state_from_populations(self, f_tree):
         """The per-component states whose streamed populations are f_tree (see LBMBase.state_from_populations)."""
         return [LBMBase.state_from_populations.__wrapped__(self, f) for f in f_tree]
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def poststreaming(self, state_tree):
         """Post-streaming populations of the per-component states, as (..., q) arrays."""
         return [self.stream(state) for state in state_tree]
 
-    @partial(jit, static_argnums=(0, 3))
+    @partial(device_array_jit, static_argnums=(0, 3))
     def step(self, state_tree, timestep, return_fpost=False, T=None):
         """
         One time step of every component: pull streaming, collision and the boundary conditions (see LBMBase.step). The
@@ -3405,7 +3466,7 @@ class MultiphaseBGK(Multiphase):
             fout_tree.append(self.stack_populations([self.precision_policy.cast_to_output(output) for output in outputs]))
         return fout_tree
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def collision(self, fin_tree, T=None):
         """
         BGK collision step for lattice, extended to pytrees.
@@ -3600,7 +3661,7 @@ class MultiphaseMRT(Multiphase):
             raise ValueError("Number of components does not match number of matrix M passed")
         self._M = value
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def adjust_surface_tension(self, psi_tree):
         """
         Adjust surface tension in multiphase MRT model. It does not effect the coexistence densities. Assumes orthogonal collision
@@ -3672,7 +3733,7 @@ class MultiphaseMRT(Multiphase):
                 })
         return out
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def _force_delta_feq(self, rho_tree, u_tree, F_tree):
         """Compute compact EDM population differences from an already evaluated force."""
         du_tree = tree_map(lambda F, rho: F / rho, F_tree, rho_tree)
@@ -3693,7 +3754,7 @@ class MultiphaseMRT(Multiphase):
             delta_usqr_tree,
         )
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def _compute_force_delta_feq(self, rho_tree, u_tree, T=None):
         """
         Compute the real-space EDM difference for all components.
@@ -3714,7 +3775,7 @@ class MultiphaseMRT(Multiphase):
         """
         return self._force_delta_feq(rho_tree, u_tree, self.compute_force(rho_tree, T=T))
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def apply_force(self, m_tree, meq_tree, rho_tree, u_tree, T=None):
         """
         Apply the exact-difference force in moment space.
@@ -3769,7 +3830,7 @@ class MultiphaseMRT(Multiphase):
                     stacklevel=3,
                 )
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def collision(self, fin_tree, T=None):
         """
         Apply the MRT collision with exact-difference forcing and the optional kappa surface-tension source:
@@ -4053,7 +4114,7 @@ class MultiphaseCascade(Multiphase):
             raise ValueError("Number of components does not match number of matrix M passed")
         self._M = value
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def compute_central_moment(self, m_tree, u_tree):
         if isinstance(self.lattice, LatticeD2Q9):
 
@@ -4367,7 +4428,7 @@ class MultiphaseCascade(Multiphase):
 
             return tree_map(lambda m, u: shift(m, u), m_tree, u_tree)
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def compute_central_moment_inverse(self, T_tree, u_tree):
         if isinstance(self.lattice, LatticeD2Q9):
 
@@ -4680,7 +4741,7 @@ class MultiphaseCascade(Multiphase):
 
             return tree_map(lambda T, u: shift_inverse(T, u), T_tree, u_tree)
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def compute_eq_central_moments(self, rho_tree):
         """
         Calculate the central moments of the equilibrium distribution.
@@ -4733,7 +4794,7 @@ class MultiphaseCascade(Multiphase):
 
         return tree_map(lambda rho: f(rho), rho_tree)
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def compute_force_central_moments(self, F_tree, psi_tree):
         """
         Calculate the central moments of the force distribution. Includes modification to accurately replicate mechanical stability conditions.
@@ -4812,14 +4873,14 @@ class MultiphaseCascade(Multiphase):
 
         return tree_map(lambda F, sigma, psi, s_b: f(F, sigma, psi, s_b), F_tree, self.sigma, psi_tree, self.s_b)
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def _apply_force_fields(self, Tdash_tree, F_tree, psi_tree):
         """Apply Cascaded forcing from force and potential fields already evaluated by collision."""
         C_tree = self.compute_force_central_moments(F_tree, psi_tree)
         Tf_tree = tree_map(lambda S, C: jnp.dot(C, jnp.eye(self.lattice.q) - 0.5 * S), self.S, C_tree)
         return tree_map(lambda Tdash, Tf: Tdash + Tf, Tdash_tree, Tf_tree)
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def apply_force(self, Tdash_tree, rho_tree, u_tree, T=None):
         """
         Modified version of the apply_force defined in LBMBase to account for modified force.
@@ -4901,7 +4962,7 @@ class MultiphaseCascade(Multiphase):
             populations_tree.append(self.stack_populations([self.precision_policy.cast_to_output(x) for x in fout]))
         return populations_tree
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def collision(self, fin_tree, T=None):
         """
         Cascaded LBM collision step for lattice. The optional temperature field

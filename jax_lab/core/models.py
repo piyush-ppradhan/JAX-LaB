@@ -2,7 +2,17 @@ import jax.numpy as jnp
 from jax import jit
 import numpy as np
 from functools import partial
-from .base import Components, LBMBase, _lattice_dot, _lattice_sum, component_mode, lattice_density_momentum, matvec_components, stack_components
+from .base import (
+    Components,
+    LBMBase,
+    _lattice_dot,
+    _lattice_sum,
+    component_mode,
+    lattice_density_momentum,
+    matvec_components,
+    method_jit,
+    stack_components,
+)
 from .lattice import LatticeD2Q9, LatticeD3Q19, LatticeD3Q27
 
 """
@@ -51,7 +61,7 @@ class BGKSim(LBMBase):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def collision(self, f):
         """
         BGK collision step for lattice.
@@ -121,7 +131,7 @@ class KBCSim(LBMBase):
             raise ValueError("KBC collision operator in 3D must only be used with D3Q27 lattice.")
         super().__init__(**kwargs)
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def collision(self, f):
         """
         KBC collision step for lattice.
@@ -211,7 +221,7 @@ class KBCSim(LBMBase):
         outputs = self.apply_fused_bounceback([jnp.broadcast_to(out, rho.shape) for out in outputs], channels, self.bounceback_mask)
         return self.stack_populations([self.precision_policy.cast_to_output(out) for out in outputs])
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def entropic_scalar_product(self, x, y, feq):
         """
         Compute the entropic scalar product of x and y to approximate gamma in KBC.
@@ -223,7 +233,7 @@ class KBCSim(LBMBase):
         """
         return jnp.sum(x * y / feq, axis=-1)
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def fdecompose_shear_d2q9(self, fneq):
         """
         Decompose fneq into shear components for D2Q9 lattice.
@@ -257,7 +267,7 @@ class KBCSim(LBMBase):
 
         return s
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def fdecompose_shear_d3q27(self, fneq):
         """
         Decompose fneq into shear components for D3Q27 lattice.
@@ -359,7 +369,7 @@ class AdvectionDiffusionBGK(LBMBase):
         """The per-direction collision applies the full-way bounce-back itself (see LBMBase.apply_fused_bounceback)."""
         return type(self).collision is AdvectionDiffusionBGK.collision and type(self).equilibrium is LBMBase.equilibrium
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def collision(self, f):
         """
         BGK collision step for lattice.
@@ -449,7 +459,7 @@ class MRTSim(LBMBase):
         # Coefficients in the compute precision (see LBMBase.sparse_collision_terms)
         self.collision_terms = self.sparse_collision_terms(collision_matrix)
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def collision(self, f):
         """
         MRT collision step for lattice, using a symbolic (sparse-coefficient) fused collision matrix instead of
@@ -520,7 +530,7 @@ class MRTSim(LBMBase):
         outputs = self.apply_fused_bounceback(outputs, channels, self.bounceback_mask)
         return self.stack_populations([self.precision_policy.cast_to_output(output) for output in outputs])
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def _compute_force_delta_feq(self, rho, u):
         """
         Real-space compact EDM difference delta_feq = feq(rho, u + du) - feq(rho, u), computed directly from
@@ -545,7 +555,7 @@ class MRTSim(LBMBase):
         delta_usqr = 1.5 * (2.0 * jnp.sum(u * du, axis=-1, keepdims=True) + jnp.sum(jnp.square(du), axis=-1, keepdims=True))
         return rho * self.w * (dcu * (1.0 + cu + 0.5 * dcu) - delta_usqr)
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def apply_force(self, m, meq, rho, u):
         """
         add force based on exact-difference method due to Kupershtokh, in moment space.
@@ -690,7 +700,7 @@ class CLBMSim(LBMBase):
             S[9, 8] = self.s_minus
             self.S = jnp.array(S, dtype=self.precision_policy.compute_dtype)
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def macroscopic_velocity(self, f, rho):
         """
         macroscopic_velocity computes the velocity and incorporates forces into velocity for Exact Difference Method (EDM) (used for SRT and MRT collision) models
@@ -713,7 +723,7 @@ class CLBMSim(LBMBase):
         else:
             return u
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def compute_central_moment(self, m, u):
         if isinstance(self.lattice, LatticeD2Q9):
 
@@ -1027,7 +1037,7 @@ class CLBMSim(LBMBase):
 
             return shift(m, u)
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def compute_central_moment_inverse(self, T, u):
         if isinstance(self.lattice, LatticeD2Q9):
 
@@ -1340,7 +1350,7 @@ class CLBMSim(LBMBase):
 
             return shift_inverse(T, u)
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def compute_eq_central_moments(self, rho):
         """
         Calculate the central moments of the equilibrium distribution.
@@ -1391,7 +1401,7 @@ class CLBMSim(LBMBase):
 
             return T_eq
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def compute_force_central_moments(self, F):
         """
         Calculate the central moments of the force distribution. Includes modification to accurately replicate mechanical stability conditions.
@@ -1455,7 +1465,7 @@ class CLBMSim(LBMBase):
 
             return C
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def apply_force(self, Tdash, rho, u):
         """
         Modified version of the apply_force defined in LBMBase to account for modified force.
@@ -1528,7 +1538,7 @@ class CLBMSim(LBMBase):
         )
         return self.stack_populations([self.precision_policy.cast_to_output(x) for x in outputs])
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def collision(self, fin):
         """
         Cascaded LBM collision step for lattice.

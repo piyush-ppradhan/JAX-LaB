@@ -228,9 +228,16 @@ def test_local_improved_wetting_matches_reference_for_multiple_components():
     assert sim.local_geometric_wetting is None
     assert sim.geometric_wetting_data is None
     assert sim.geometric_fluid_mask is None
-    assert all(data is not None for data in (sim.local_improved_wetting_data[0][0], sim.local_improved_wetting_data[1][0]))
+    assert all(data is not None for data in sim.dense_improved_wetting_data)
     for actual_component, expected_component in zip(actual, expected, strict=True):
         assert np.max(np.abs(np.asarray(actual_component) - expected_component)) < 1e-6
+
+    # The per-BC local scatters (used for dynamic walls) give the same densities as the dense update
+    sim.dense_improved_wetting_data = [None, None]
+    sim.local_improved_wetting_data = sim._make_local_improved_wetting_data()
+    assert all(data is not None for data in (sim.local_improved_wetting_data[0][0], sim.local_improved_wetting_data[1][0]))
+    for scattered, dense in zip(sim.apply_contact_angle(rho_tree), actual, strict=True):
+        np.testing.assert_array_equal(np.asarray(scattered), np.asarray(dense))
 
 
 def _reference_geometric_wetting(rho, component_data, fluid_mask):

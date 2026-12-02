@@ -1,6 +1,8 @@
 """Singlephase lattice Boltzmann simulation structure, later modified for multiphase implementation."""
 
 import copy
+import functools
+import inspect
 import logging
 import time
 import warnings
@@ -36,6 +38,72 @@ from .precision_policy import PrecisionPolicy
 from .utils import AsyncOutputWriter, colored, downsample_field
 
 logger = logging.getLogger(__name__)
+
+
+def _is_x_sharded(value):
+    """
+    Whether value is a concrete device array split along the x mesh axis over more than one device (a per-node field or
+    per-shard data). On one device an embedded constant costs nothing at run time (and XLA can fold it), so such arrays
+    stay embedded there.
+    """
+    if not isinstance(value, jax.Array) or isinstance(value, jax.core.Tracer):
+        return False
+    sharding = getattr(value, "sharding", None)
+    if not isinstance(sharding, NamedSharding) or not sharding.spec or sharding.mesh.shape.get("x", 1) < 2:
+        return False
+    first = sharding.spec[0]
+    return first == "x" or (isinstance(first, tuple) and "x" in first)
+
+
+def method_jit(fun, *, static_argnums=(0,), **jit_kwargs):
+    """
+    jax.jit for solver methods (argument 0 the solver, static). Same as partial(jit, static_argnums=...), except inside a
+    device_array_jit trace (step, advance), where the solver's x-split arrays are bound to that trace's arguments: there
+    the method runs unjitted, traced inline (XLA inlines nested jits anyway), since a nested jit would reuse the trace it
+    made with the arrays it first captured.
+    """
+    jitted = jit(fun, static_argnums=static_argnums, **jit_kwargs)
+
+    @functools.wraps(fun)
+    def call(*args, **kwargs):
+        if args and getattr(args[0], "_device_arrays_bound", False):
+            return fun(*args, **kwargs)
+        return jitted(*args, **kwargs)
+
+    call.jitted = jitted
+    return call
+
+
+def device_array_jit(fun, *, static_argnums=(0,)):
+    """
+    jax.jit for the solver's time-step entry points (step, advance) that passes the solver's x-split device arrays
+    (bounce-back and wetting masks, average-density denominators, boundary-pass rows, ...: see
+    LBMBase._device_array_leaves) as arguments instead of capturing them. Captured, an array is embedded in the program as
+    a constant of the global shape: on several devices every device then holds the whole array and slices its shard out at
+    run time, inside the fused kernels. As arguments each device receives its own shard. During the trace the solver's
+    attributes hold the argument tracers (and its method_jit methods run inline). Arguments are bound to the signature
+    (defaults filled in), so a call that leaves a default out compiles the same program as one that passes it.
+    """
+    signature = inspect.signature(fun)
+    # Positions in traced(solver, arrays, *arguments): argument i of fun moves to i + 1
+    traced_static = tuple(0 if i == 0 else i + 1 for i in static_argnums)
+
+    def traced(solver, arrays, *args):
+        with solver._bound_device_arrays(arrays):
+            return fun(solver, *args)
+
+    jitted = jit(traced, static_argnums=traced_static)
+
+    @functools.wraps(fun)
+    def call(solver, *args, **kwargs):
+        if getattr(solver, "_device_arrays_bound", False):
+            return fun(solver, *args, **kwargs)
+        bound = signature.bind(solver, *args, **kwargs)
+        bound.apply_defaults()
+        return jitted(solver, solver._device_array_leaves(), *bound.args[1:])
+
+    call.jitted = jitted
+    return call
 
 
 def quiet_steps(timestep, t_max, io_rate, print_info_rate, checkpoint_rate):
@@ -664,7 +732,50 @@ class LBMBase(object):
         link_fullway_walls(self.BCs)
         logger.info("Time to create the local masks and normal arrays: %.6f seconds", time.time() - start)
 
-    @partial(jit, static_argnums=(0, 1, 2, 4))
+    def _device_array_leaves(self):
+        """
+        The x-split device arrays held in the solver's attributes, as {attribute: [arrays]}: the arguments device_array_jit
+        passes to step and advance (see there). An attribute's other leaves (None, Python numbers, objects) stay as they
+        are. Collected once; again when one of the collected attributes has been reassigned.
+        """
+        cache = self.__dict__.get("_device_array_cache")
+        if cache is None or any(self.__dict__.get(name) is not entry[0] for name, entry in cache.items()):
+            cache = {}
+            for name, value in list(vars(self).items()):
+                if name.startswith("_device_array"):
+                    continue
+                try:
+                    leaves, treedef = jax.tree_util.tree_flatten(value)
+                except Exception:  # e.g. a dict with keys that do not sort
+                    continue
+                positions = [i for i, leaf in enumerate(leaves) if _is_x_sharded(leaf)]
+                if positions:
+                    cache[name] = (value, treedef, leaves, positions)
+            self.__dict__["_device_array_cache"] = cache
+            self.__dict__["_device_array_arguments"] = {name: [leaves[i] for i in positions] for name, (_, _, leaves, positions) in cache.items()}
+        return self.__dict__["_device_array_arguments"]
+
+    @contextmanager
+    def _bound_device_arrays(self, arrays):
+        """Within: the attributes collected by _device_array_leaves hold arrays (tracers) in place of their x-split
+        arrays, and the solver's method_jit methods run inline (see device_array_jit)."""
+        cache = self.__dict__.get("_device_array_cache", {})
+        saved = {}
+        try:
+            for name, replacements in arrays.items():
+                _, treedef, leaves, positions = cache[name]
+                leaves = list(leaves)
+                for position, replacement in zip(positions, replacements, strict=True):
+                    leaves[position] = replacement
+                saved[name] = self.__dict__[name]
+                self.__dict__[name] = jax.tree_util.tree_unflatten(treedef, leaves)
+            self.__dict__["_device_arrays_bound"] = True
+            yield
+        finally:
+            self.__dict__.update(saved)
+            self.__dict__["_device_arrays_bound"] = False
+
+    @partial(method_jit, static_argnums=(0, 1, 2, 4))
     def distributed_array_init(self, shape, ttype, init_val=0, sharding=None):
         """
         Initialize a distributed array using JAX, with a specified shape, data type, and initial value.
@@ -689,7 +800,7 @@ class LBMBase(object):
         x = jnp.full(shape=shape, fill_value=init_val, dtype=ttype)
         return jax.lax.with_sharding_constraint(x, sharding)
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def create_grid_mask(self, solid_halo_voxels):
         """
         This function creates a mask for the background grid that accounts for the location of the boundaries.
@@ -1165,7 +1276,7 @@ class LBMBase(object):
         local_indices, (local_out,) = self._split_local_indices(indices, out)
         return local_indices, local_out
 
-    @partial(jit, static_argnums=(0, 3), inline=True)
+    @partial(method_jit, static_argnums=(0, 3), inline=True)
     def equilibrium(self, rho, u, cast_output=True):
         """
         This function computes the equilibrium distribution function in the Lattice Boltzmann Method.
@@ -1205,7 +1316,7 @@ class LBMBase(object):
         else:
             return feq
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def momentum_flux(self, fneq):
         """
         This function computes the momentum flux, which is the product of the non-equilibrium
@@ -1224,7 +1335,7 @@ class LBMBase(object):
         """
         return jnp.dot(fneq, self.lattice.cc)
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def update_macroscopic(self, f):
         """
         This function computes the macroscopic variables (density and velocity) based on the
@@ -1354,7 +1465,7 @@ class LBMBase(object):
         f = lax.optimization_barrier(jnp.moveaxis(f, -1, 0))
         return tuple(f[i] for i in range(self.q))
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def streaming(self, f):
         """
         Stream a (..., q) array along the lattice directions, out[..., i](x) = f[..., i](x - c_i), periodic across the
@@ -1371,7 +1482,7 @@ class LBMBase(object):
         """
         return jnp.stack(self._pull_kernel(state.fields, state.lo, state.hi), axis=-1)
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def state_from_populations(self, f):
         """
         The state whose streamed populations are f (post-streaming populations, e.g. the initial ones or a restored
@@ -1473,13 +1584,13 @@ class LBMBase(object):
         hook = type(self).post_collision is LBMBase.post_collision or self.post_collision_per_direction
         return self._collision_applies_bounceback() and hook
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def poststreaming(self, state):
         """Post-streaming populations of a state (after the PostStreaming boundary conditions) as a (..., q) array: what
         output, checkpoints and run() return."""
         return self.stream(state)
 
-    @partial(jit, static_argnums=(0, 3))
+    @partial(device_array_jit, static_argnums=(0, 3))
     def step(self, state, timestep, return_fpost=False):
         """
         One time step: pull streaming, collision, and the boundary conditions, fused into one pass over the populations.
@@ -1504,7 +1615,7 @@ class LBMBase(object):
         new_state, postcollision_fields = self._prepare_streaming(f_postcollision, state, timestep)
         return new_state, (jnp.stack(postcollision_fields, axis=-1) if return_fpost else None)
 
-    @partial(jit, static_argnums=(0,))
+    @partial(device_array_jit, static_argnums=(0,))
     def advance(self, state, timestep, n_pairs):
         """
         2 n_pairs time steps from timestep, as one loop on the device: no host round trip per step, so short steps (small
@@ -2298,7 +2409,7 @@ class LBMBase(object):
         """
         pass
 
-    @partial(jit, static_argnums=(0,))
+    @partial(method_jit, static_argnums=(0,))
     def collision(self, fin):
         """
         This function performs the collision step in the Lattice Boltzmann Method.
@@ -2420,7 +2531,7 @@ class LBMBase(object):
         buoyancy = jnp.repeat(rho - rho.mean(), repeats=self.dim, axis=-1) * self.buoyancy_gravity
         return buoyancy + self.force
 
-    @partial(jit, static_argnums=(0,), inline=True)
+    @partial(method_jit, static_argnums=(0,), inline=True)
     def apply_force(self, f_postcollision, feq, rho, u):
         """
         add force based on exact-difference method due to Kupershtokh
