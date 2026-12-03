@@ -88,6 +88,228 @@ Computations use *pytrees* to **model any number of components**, each with its 
 - **Dirichlet:** Prescribes temperature at the boundary.
 - **Neumann:** Prescribes the normal temperature gradient.
 
+## Performance
+JAX-LaB delivers on the order of a **billion lattice updates per second** on a **single workstation-grade GPU** and exhibits **strong scaling when distributed across multiple GPUs**. 
+
+The following performance results where obtained on Columbia University's Ginsburg cluster (2 GPUs per node, so 4, 6 and 8 GPUs span 2, 3 and 4 nodes) for 500 time steps with `compute_MLUPS=True` (no I/O), D3Q19, FP32 arithmetic and FP32 storage.
+
+### Single-Phase (BGK, lid-driven cavity): single GPU
+```mermaid
+---
+config:
+    themeVariables: {
+        sectionBkgColor: "#99999999",
+        altSectionBkgColor: "#00000000",
+        titleColor: "#AFAFAF",
+        textColor: "#AFAFAF",
+        taskTextColor: "black",
+        taskBorderColor: "#487E3A"
+    }
+    themeCSS: >
+        [id$="Nvidia"] { fill: #76B900; stroke: #76B900 }
+    gantt:
+        titleTopMargin: 42
+        topPadding: 70
+        leftPadding: 260
+        rightPadding: 5
+        sectionFontSize: 20
+        fontSize: 20
+        barHeight: 20
+        barGap: 3
+        numberSectionStyles: 2
+---
+gantt
+
+title [MLUPs/s] - D3Q19, FP32/FP32
+dateFormat X
+axisFormat %s
+
+section A100 PCIe 40GB
+	8351 :Nvidia, 0, 8351
+section V100S PCIe 32GB
+	5366 :Nvidia, 0, 5366
+section A40 48GB
+	2807 :Nvidia, 0, 2807
+section Quadro RTX 8000 48GB
+	1853 :Nvidia, 0, 1853
+```
+### Multiphase (MRT, Peng-Robinson droplet with wetting): single GPU
+```mermaid
+---
+config:
+    themeVariables: {
+        sectionBkgColor: "#99999999",
+        altSectionBkgColor: "#00000000",
+        titleColor: "#AFAFAF",
+        textColor: "#AFAFAF",
+        taskTextColor: "black",
+        taskBorderColor: "#487E3A"
+    }
+    themeCSS: >
+        [id$="Nvidia"] { fill: #76B900; stroke: #76B900 }
+    gantt:
+        titleTopMargin: 42
+        topPadding: 70
+        leftPadding: 260
+        rightPadding: 5
+        sectionFontSize: 20
+        fontSize: 20
+        barHeight: 20
+        barGap: 3
+        numberSectionStyles: 2
+---
+gantt
+
+title [MLUPs/s] - D3Q19, FP32/FP32
+dateFormat X
+axisFormat %s
+
+section A100 PCIe 40GB
+	4066 :Nvidia, 0, 4066
+section V100S PCIe 32GB
+	2313 :Nvidia, 0, 2313
+section A40 48GB
+	1501 :Nvidia, 0, 1501
+section Quadro RTX 8000 48GB
+	852 :Nvidia, 0, 852
+```
+### Single-Phase (BGK, lid-driven cavity): multi-GPU (weak scaling)
+```mermaid
+---
+config:
+    themeVariables: {
+        sectionBkgColor: "#99999999",
+        altSectionBkgColor: "#00000000",
+        titleColor: "#AFAFAF",
+        textColor: "#AFAFAF",
+        taskTextColor: "black",
+        taskBorderColor: "#487E3A"
+    }
+    themeCSS: >
+        [id$="Nvidia"] { fill: #76B900; stroke: #76B900 }
+    gantt:
+        titleTopMargin: 42
+        topPadding: 70
+        leftPadding: 260
+        rightPadding: 5
+        sectionFontSize: 20
+        fontSize: 20
+        barHeight: 20
+        barGap: 3
+        numberSectionStyles: 2
+---
+gantt
+
+title [MLUPs/s] - D3Q19, FP32/FP32
+dateFormat X
+axisFormat %s
+
+section 6x A100 PCIe 40GB
+	44600 :Nvidia, 0, 44600
+section 4x A100 PCIe 40GB
+	29750 :Nvidia, 0, 29750
+section 2x A100 PCIe 40GB
+	15116 :Nvidia, 0, 15116
+section 1x A100 PCIe 40GB
+	8351 :Nvidia, 0, 8351
+
+section 6x V100S PCIe 32GB
+	29500 :Nvidia, 0, 29500
+section 4x V100S PCIe 32GB
+	19700 :Nvidia, 0, 19700
+section 2x V100S PCIe 32GB
+	9999 :Nvidia, 0, 9999
+section 1x V100S PCIe 32GB
+	5366 :Nvidia, 0, 5366
+
+section 8x A40 48GB
+	21568 :Nvidia, 0, 21568
+section 4x A40 48GB
+	10790 :Nvidia, 0, 10790
+section 2x A40 48GB
+	5440 :Nvidia, 0, 5440
+section 1x A40 48GB
+	2807 :Nvidia, 0, 2807
+
+section 8x Quadro RTX 8000 48GB
+	14205 :Nvidia, 0, 14205
+section 4x Quadro RTX 8000 48GB
+	7168 :Nvidia, 0, 7168
+section 2x Quadro RTX 8000 48GB
+	3623 :Nvidia, 0, 3623
+section 1x Quadro RTX 8000 48GB
+	1853 :Nvidia, 0, 1853
+
+```
+### Multiphase (MRT, Peng-Robinson droplet with wetting): multi-GPU (weak scaling)
+```mermaid
+---
+config:
+    themeVariables: {
+        sectionBkgColor: "#99999999",
+        altSectionBkgColor: "#00000000",
+        titleColor: "#AFAFAF",
+        textColor: "#AFAFAF",
+        taskTextColor: "black",
+        taskBorderColor: "#487E3A"
+    }
+    themeCSS: >
+        [id$="Nvidia"] { fill: #76B900; stroke: #76B900 }
+    gantt:
+        titleTopMargin: 42
+        topPadding: 70
+        leftPadding: 260
+        rightPadding: 5
+        sectionFontSize: 20
+        fontSize: 20
+        barHeight: 20
+        barGap: 3
+        numberSectionStyles: 2
+---
+gantt
+
+title [MLUPs/s] - D3Q19, FP32/FP32
+dateFormat X
+axisFormat %s
+
+section 6x A100 PCIe 40GB
+	20250 :Nvidia, 0, 20250
+section 4x A100 PCIe 40GB
+	13500 :Nvidia, 0, 13500
+section 2x A100 PCIe 40GB
+	6853 :Nvidia, 0, 6853
+section 1x A100 PCIe 40GB
+	4066 :Nvidia, 0, 4066
+
+section 6x V100S PCIe 32GB
+	11800 :Nvidia, 0, 11800
+section 4x V100S PCIe 32GB
+	7850 :Nvidia, 0, 7850
+section 2x V100S PCIe 32GB
+	4003 :Nvidia, 0, 4003
+section 1x V100S PCIe 32GB
+	2313 :Nvidia, 0, 2313
+
+section 8x A40 48GB
+	10619 :Nvidia, 0, 10619
+section 4x A40 48GB
+	5318 :Nvidia, 0, 5318
+section 2x A40 48GB
+	2672 :Nvidia, 0, 2672
+section 1x A40 48GB
+	1501 :Nvidia, 0, 1501
+
+section 8x Quadro RTX 8000 48GB
+	6033 :Nvidia, 0, 6033
+section 4x Quadro RTX 8000 48GB
+	3028 :Nvidia, 0, 3028
+section 2x Quadro RTX 8000 48GB
+	1565 :Nvidia, 0, 1565
+section 1x Quadro RTX 8000 48GB
+	852 :Nvidia, 0, 852
+
+```
+
 ## Documentation
 Complete API documentation is available [here](https://piyush-ppradhan.github.io/JAX-LaB/), or you can build and preview it locally:
 ```bash

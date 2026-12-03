@@ -16,7 +16,7 @@ import numpy as np
 import orbax.checkpoint as orb
 from jax import jit, lax, shard_map
 from jax.experimental.multihost_utils import process_allgather
-from jax.sharding import AxisType, NamedSharding, PartitionSpec
+from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
 from .boundary_conditions import (
     INLET_OUTLET_BC_TYPES,
@@ -466,14 +466,15 @@ class LBMBase(object):
         # Define the left permutation
         self.left_perm = [((i + 1) % self.n_devices, i) for i in range(self.n_devices)]
 
-        # Set up the device mesh and sharding
+        # Set up the device mesh and sharding. A 1D ring along x over jax.devices() in process order (a node's devices
+        # adjacent); jax.make_mesh rejects GPUs spread over several processes (multi-node) as a multi-slice topology.
         if self.dim == 2:
-            self.mesh = jax.make_mesh((self.n_devices, 1, 1), ("x", "y", "value"), axis_types=(AxisType.Auto,) * 3)
+            self.mesh = Mesh(np.asarray(jax.devices()).reshape(self.n_devices, 1, 1), ("x", "y", "value"), axis_types=(AxisType.Auto,) * 3)
             self.devices = self.mesh.devices
             self.sharding = NamedSharding(self.mesh, P("x", "y", "value"))
 
         elif self.dim == 3:
-            self.mesh = jax.make_mesh((self.n_devices, 1, 1, 1), ("x", "y", "z", "value"), axis_types=(AxisType.Auto,) * 4)
+            self.mesh = Mesh(np.asarray(jax.devices()).reshape(self.n_devices, 1, 1, 1), ("x", "y", "z", "value"), axis_types=(AxisType.Auto,) * 4)
             self.devices = self.mesh.devices
             self.sharding = NamedSharding(self.mesh, P("x", "y", "z", "value"))
 
