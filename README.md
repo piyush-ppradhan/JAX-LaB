@@ -89,9 +89,12 @@ Computations use *pytrees* to **model any number of components**, each with its 
 - **Neumann:** Prescribes the normal temperature gradient.
 
 ## Performance
-JAX-LaB delivers on the order of a **billion lattice updates per second** on a **single workstation-grade GPU** and exhibits **strong scaling when distributed across multiple GPUs**. 
+JAX-LaB delivers on the order of a **billion lattice updates per second** on a **single workstation-grade GPU** and exhibits good scaling when distributed across **multiple GPUs**. 
 
 The following performance results where obtained on Columbia University's Ginsburg cluster (2 GPUs per node, so 4, 6 and 8 GPUs span 2, 3 and 4 nodes) for 500 time steps with `compute_MLUPS=True` (no I/O), D3Q19, FP32 arithmetic and FP32 storage.
+
+> [!NOTE]
+> If you are using JAX-LaB and have performance results for other hardware, please consider submitting them as a pull request.
 
 ### Single-Phase (BGK, lid-driven cavity): single GPU
 ```mermaid
