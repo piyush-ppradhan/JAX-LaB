@@ -399,10 +399,18 @@ class AdvectionDiffusionBGK(LBMBase):
 class MRTSim(LBMBase):
     """
     Multi-relaxation time model.
+
+    The shear (viscous) moments relax with s_v, giving nu = cs^2 (1 / s_v - 1/2). s_v defaults to omega when it is not
+    given; one of the two must be provided, and omega is set to s_v.
     """
 
     def __init__(self, **kwargs):
-        kwargs.update({"omega": 1.0})
+        s_v = kwargs.get("s_v")
+        if s_v is None:
+            s_v = kwargs.get("omega")
+        if s_v is None:
+            raise ValueError("MRTSim requires the shear relaxation rate 's_v' (or 'omega')")
+        kwargs["omega"] = s_v
         super().__init__(**kwargs)
         self.s_rho = kwargs.get("s_rho")
         self.s_e = kwargs.get("s_e")
@@ -448,7 +456,7 @@ class MRTSim(LBMBase):
                 dtype=self.precision_policy.compute_dtype,
             )
         else:
-            NotImplementedError(f"Lattice type {self.lattice.name} has not been implemented")
+            raise NotImplementedError(f"MRTSim is implemented for D2Q9 and D3Q19 only, not {self.lattice.name}")
 
         # Fused collision matrix K = M @ S @ M_inv, replacing the three separate moment-space matrix multiplies
         # (f @ M, relax, @ M_inv) in collision() with symbolic, sparse-coefficient columns compiled from K's

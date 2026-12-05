@@ -104,6 +104,7 @@ if __name__ == "__main__":
         "s_eta": 1.0,
         "s_j": 0.0,
         "s_q": 1.0,
+        "s_v": 1.0,
         "io_rate": 2500,
         "print_info_rate": 500,
     }

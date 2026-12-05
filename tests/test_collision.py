@@ -325,6 +325,47 @@ def test_cascaded_d3q19_shear_wave_decays_with_set_viscosity(s_v):
     np.testing.assert_allclose(nu_measured, nu_expected, rtol=0.01)
 
 
+@pytest.mark.parametrize("rates", [dict(s_v=1.6), dict(omega=0.8)], ids=["s_v", "omega"])
+def test_mrt_d3q19_shear_wave_decays_with_set_viscosity(rates):
+    """A shear wave u_x(y) must decay at nu = cs2 (1 / s_v - 1/2) for the s_v passed (or omega when s_v is not given).
+    MRTSim used to fix s_v at 1.0 whatever was passed."""
+    n, amplitude = 16, 1e-3
+    lattice = LatticeD3Q19("f64/f64")
+    sim = MRTSim(
+        lattice=lattice, nx=n, ny=n, nz=n, precision="f64/f64", io_rate=0, print_info_rate=0, checkpoint_rate=0,
+        M=_mrt_matrix(lattice), s_rho=0.0, s_e=1.2, s_eta=1.0, s_j=0.0, s_q=1.0, s_pi=1.0, s_m=1.0, **rates,
+    )  # fmt: skip
+    rate = next(iter(rates.values()))
+    assert sim.s_v == rate and sim.omega == rate
+    k = 2.0 * np.pi / n
+    profile = np.sin(k * np.arange(n))[None, :, None]
+    u0 = np.zeros((n, n, n, 3))
+    u0[..., 0] = amplitude * profile
+    f = sim.initialize_populations(jnp.ones((n, n, n, 1)), jnp.asarray(u0))
+
+    def mode(f):
+        rho, u = sim.update_macroscopic(f)
+        return float(np.mean(np.asarray(u[..., 0]) * profile) * 2.0)
+
+    t0, t1 = 50, 250
+    for t in range(t1):
+        if t == t0:
+            a0 = mode(f)
+        f = sim.streaming(sim.collision(f))
+    nu_measured = np.log(a0 / mode(f)) / (k**2 * (t1 - t0))
+    nu_expected = (1.0 / rate - 0.5) / 3.0
+    np.testing.assert_allclose(nu_measured, nu_expected, rtol=0.01)
+
+
+def test_mrt_requires_shear_rate():
+    lattice = LatticeD2Q9("f32/f32")
+    with pytest.raises(ValueError, match="s_v"):
+        MRTSim(
+            lattice=lattice, nx=8, ny=8, nz=0, precision="f32/f32", io_rate=0, print_info_rate=0, checkpoint_rate=0,
+            M=_mrt_matrix(lattice), s_rho=1.0, s_e=1.0, s_eta=1.0, s_j=1.0, s_q=1.0,
+        )  # fmt: skip
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Multiphase cascaded collision: fused force/potential evaluation
 # ---------------------------------------------------------------------------------------------------------------------
