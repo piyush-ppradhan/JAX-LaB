@@ -1,201 +1,127 @@
 """
-Two-dimensional saturated pool-boiling simulation.
+Two-dimensional saturated pool boiling, set up as in
 
-The thermal and buoyancy parameters follow Fei et al., "Mesoscopic simulation of three-dimensional pool boiling based on a phase-change cascaded lattice Boltzmann method",
-Physics of Fluids 32, 103312 (2020). A saturated Peng-Robinson liquid pool is heated from below at Ja = 0.22. Conductivity is proportional to density and buoyancy acts on
-the local density deviation from the domain average after a 1000-step gravity-free relaxation. A Gaussian temperature disturbance triggers nucleation at the first fluid layer.
-The top and bottom are no-slip isothermal walls, while x is periodic.
+    Q. Li, Q. J. Kang, M. M. Francois, Y. L. He and K. H. Luo, "Lattice Boltzmann modeling of boiling heat transfer: The boiling
+    curve and the effects of wettability", Int. J. Heat Mass Transfer 85, 787-796 (2015), arXiv:1501.03857.
+
+Equation numbers below refer to that paper.
+
+Fluid (overrides of MultiphaseMRT in PoolFluid):
+  - D2Q9 MRT collision in moment space, m* = m - Lambda (m - m_eq) + (I - Lambda/2) S, Eqs. (2)-(5), with the improved forcing
+    scheme of Eq. (8) (sigma = 1.2 for thermodynamic consistency with a = 3/49);
+  - interaction force F_m = -G psi(x) sum_a w_a psi(x + e_a) e_a, Eq. (7), G = -1, w = 1/3 (|e| = 1) and 1/12 (|e|^2 = 2),
+    psi = sqrt(2 (p_EOS - rho cs^2) / (G c^2)) with the Peng-Robinson p_EOS of Eq. (21) at the local temperature;
+  - buoyancy F_b = (rho - rho_ave) g, Eq. (9), g = 3e-5; rho v = sum_a e_a f_a + F / 2, Eq. (6);
+  - kinematic viscosities nu_L = 0.1 and nu_V = 0.5/3;
+  - no-slip walls at y = 0 and y = L_y with the Zou-He scheme (wet nodes); periodic in x. The fluid-fluid force is not applied at
+    the wall nodes, which gives a contact angle of about 44.5 degrees (no fluid-solid force, G_w = 0).
+Temperature (MultiphaseThermal with PoolBoiling.prepare_RHS): Eq. (18), lambda = rho c_v chi with c_v = 6 and c_v chi = 0.028, classical
+RK4 (Eqs. (19)-(20)) with rho and v at the t level, isotropic central differences. The bottom wall is held at T_b = T_s + dT, the top
+wall at T_s = 0.86 T_c (rho_L = 6.5, rho_V = 0.38). 600 x 150 domain, liquid for 0 <= y < 90 and vapour above, T = T_s initially.
+
+Not specified in the paper and chosen here:
+  - the relaxation rates other than the shear ones: s_rho = s_j = 1.0, s_e = s_zeta = 0.8, s_q = 1.1 (Li, Luo & Li 2013);
+  - the shear relaxation time, interpolated linearly in density between the vapour and liquid values;
+  - the "small fluctuations" that enhance the bubble formation: a fixed random perturbation of the bottom-wall temperature, uniform
+    in +-1 % of dT (a +-10 % perturbation seeds so many nucleation sites that film boiling never forms at dT = 0.035).
+The default dT = 0.0137 is the nucleate-boiling case of Fig. 1 of the paper (Ja = c_v dT / h_fg = 0.144).
 """
 
-import operator
+import logging
 import os
 from functools import partial
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import jit
-from jax.tree import map as tree_map
-from jax.tree import reduce
 
-from jax_lab.core.base import _lattice_dot, _lattice_sum
-from jax_lab.core.boundary_conditions import BounceBack, DirichletTemperature
-from jax_lab.core.shanchen.eos import PengRobinson
+jax.config.update("jax_enable_x64", True)  # f64: see precision below
+
+from jax_lab.core.base import method_jit
+from jax_lab.core.boundary_conditions import DirichletTemperature
 from jax_lab.core.lattice import LatticeD2Q9
+from jax_lab.core.shanchen.eos import PengRobinson
 from jax_lab.core.shanchen.multiphase import MultiphaseMRT
 from jax_lab.core.shanchen.thermal import MultiphaseThermal
 from jax_lab.core.utils import save_fields_hdf5_xdmf
 
-import logging
-
 logging.basicConfig(level=logging.INFO, format="%(message)s", force=True)
 logger = logging.getLogger(__name__)
-
-# from jax_lab.core.utils import save_fields_vtk
 
 output_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output_pool_boiling_2d")
 
 
 class PoolFluid(MultiphaseMRT):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
+    """Pseudopotential MRT fluid of Li et al. (2015): Eq. (8) forcing, Eq. (7) force, Zou-He walls and a density-dependent viscosity.
+
+    No library boundary conditions are set, so the streaming is periodic in both directions; the collision rebuilds the unknown
+    populations of the wall rows (y = 0 and y = L_y) with the Zou-He no-slip scheme before anything else uses them.
+    """
 
     def set_boundary_conditions(self):
-        # No-slip walls at the bottom and top; periodic in x. Wetting is
-        # prescribed only on the heated bottom wall.
-        bottom = tuple(self.bounding_box_indices["bottom"].T)
-        top = tuple(self.bounding_box_indices["top"].T)
-        for i in range(self.n_components):
-            self.BCs[i].append(BounceBack(bottom, self.grid_info, self.precision_policy, theta=contact_angle))
-            self.BCs[i].append(BounceBack(top, self.grid_info, self.precision_policy))
+        pass
 
     def initialize_macroscopic_fields(self):
-        y = np.linspace(0, self.ny - 1, self.ny, dtype=int)
-        y = np.broadcast_to(y, (self.nx, self.ny))
-
-        # Saturated liquid below 0.6H and saturated vapor above it.
-        rho = np.where(y < h_liquid, rho_l, rho_g)
-        rho = rho.reshape((self.nx, self.ny, 1))
+        y = np.broadcast_to(np.arange(self.ny), (self.nx, self.ny))
+        rho = np.where(y < h_liquid, rho_l, rho_g).reshape((self.nx, self.ny, 1))
         rho = self.distributed_array_init((self.nx, self.ny, 1), self.precision_policy.compute_dtype, init_val=rho)
-        rho_tree = [self.precision_policy.cast_to_output(rho)]
+        u = self.distributed_array_init((self.nx, self.ny, 2), self.precision_policy.compute_dtype, init_val=np.zeros((self.nx, self.ny, 2)))
+        return [self.precision_policy.cast_to_output(rho)], [self.precision_policy.cast_to_output(u)]
 
-        u = np.zeros((self.nx, self.ny, 2))
-        u = self.distributed_array_init((self.nx, self.ny, 2), self.precision_policy.compute_dtype, init_val=u)
-        u_tree = [self.precision_policy.cast_to_output(u)]
-        return rho_tree, u_tree
+    @staticmethod
+    def zou_he_walls(f):
+        """Zou-He no-slip (u = 0) at the wet wall nodes: rebuild the populations that streamed in across the wall."""
+        f0, f1 = f[:, 0], f[:, -1]
+        d0 = 0.5 * (f0[:, 1] - f0[:, 3])
+        d1 = 0.5 * (f1[:, 1] - f1[:, 3])
+        bottom = f0.at[:, 2].set(f0[:, 4]).at[:, 5].set(f0[:, 7] - d0).at[:, 6].set(f0[:, 8] + d0)
+        top = f1.at[:, 4].set(f1[:, 2]).at[:, 7].set(f1[:, 5] + d1).at[:, 8].set(f1[:, 6] - d1)
+        return f.at[:, 0].set(bottom).at[:, -1].set(top)
 
-    @partial(jit, static_argnums=(0,))
-    def compute_buoyancy_force(self, rho_tree, timestep):
-        """
-        Compute density-relative buoyancy after interface relaxation.
+    def li_fields(self, f, T):
+        """Density, force-corrected velocity, total force, interaction force and pseudopotential from post-streaming populations
+        whose wall rows have been completed by zou_he_walls (Eqs. (6), (7) and (9))."""
+        c = np.asarray(self.lattice.c)  # (2, q)
+        rho = f.sum(-1)
+        jx = (f * c[0]).sum(-1)
+        jy = (f * c[1]).sum(-1)
+        p = self.compute_pressure([rho[..., None]], T=T)[0][..., 0]
+        psi = jnp.sqrt(jnp.maximum(2.0 * (rho * self.lattice.cs2 - p), 0.0))  # G = -1, c = 1
+        Fmx = jnp.zeros_like(rho)
+        Fmy = jnp.zeros_like(rho)
+        for i in range(1, self.q):
+            ex, ey = int(c[0, i]), int(c[1, i])
+            w = 1.0 / 3.0 if ex * ex + ey * ey == 1 else 1.0 / 12.0
+            psi_n = jnp.roll(psi, (-ex, -ey), axis=(0, 1))
+            Fmx, Fmy = Fmx + w * ex * psi_n, Fmy + w * ey * psi_n
+        interior = jnp.ones_like(rho).at[:, (0, -1)].set(0.0)  # the force is not applied at the walls
+        Fmx, Fmy = psi * Fmx * interior, psi * Fmy * interior
+        Fby = -(rho - rho.mean()) * gravity * interior
+        Fx, Fy = Fmx, Fmy + Fby
+        ux = (jx + 0.5 * Fx) / rho
+        uy = (jy + 0.5 * Fy) / rho
+        return rho, ux, uy, Fx, Fy, Fmx, Fmy, psi
 
-        Parameters
-        ----------
-        rho_tree (pytree of jax.numpy.ndarray): Component density fields.
-        timestep (int): Current simulation timestep.
-
-        Returns
-        -------
-        pytree of jax.numpy.ndarray: Component buoyancy-force fields.
-        """
-        rho_average = self.compute_total_density(rho_tree).mean()
-        gravity_vector = jnp.array([0.0, -gravity], dtype=self.precision_policy.compute_dtype)
-        gravity_active = jnp.asarray(timestep > gravity_relaxation_steps, dtype=self.precision_policy.compute_dtype)
-        return tree_map(lambda rho: gravity_active * (rho - rho_average) * gravity_vector, rho_tree)
-
-    # Fluid-fluid force of the current time step, shared by the coupled step with the collision (see the thermal step)
-    _shared_force = None
-
-    def compute_force(self, rho_tree, T=None):
-        """Fluid-fluid force. Within the coupled step it returns the force already computed for this time step from the
-        same populations and temperature (identical values) instead of computing it a second time in the collision.
-
-        Parameters
-        ----------
-        rho_tree (pytree of jax.numpy.ndarray): Component density fields.
-        T (jax.numpy.ndarray, optional): Temperature field.
-
-        Returns
-        -------
-        pytree of jax.numpy.ndarray: Fluid-fluid force fields.
-        """
-        if self._shared_force is not None:
-            return self._shared_force
-        return super().compute_force(rho_tree, T=T)
-
-    def force_corrected_fields(self, f_tree, T, timestep):
-        """Density and force-corrected velocity (as macroscopic_velocity), with the density and momentum summed per lattice
-        direction instead of matrix products of the populations (exact in single precision, and fused into one kernel).
-
-        Parameters
-        ----------
-        f_tree (pytree of jax.numpy.ndarray): Component populations.
-        T (jax.numpy.ndarray): Temperature field.
-        timestep (int): Current timestep.
-
-        Returns
-        -------
-        tuple: Component density, velocity and fluid-fluid force fields.
-        """
-        directions = self._lattice_directions
-        channels_tree = [[self.precision_policy.cast_to_compute(f[..., i]) for i in range(self.q)] for f in f_tree]
-        rho_tree = [sum(channels)[..., None] for channels in channels_tree]
-        momentum_tree = [jnp.stack([_lattice_sum(directions, channels, axis) for axis in range(self.dim)], axis=-1) for channels in channels_tree]
-        force_tree = self.compute_force(rho_tree, T=T)
-        buoyancy_tree = self.compute_buoyancy_force(rho_tree, timestep)
-        u_tree = [
-            (momentum + 0.5 * force + 0.5 * buoyancy) / rho
-            for momentum, force, buoyancy, rho in zip(momentum_tree, force_tree, buoyancy_tree, rho_tree, strict=True)
-        ]
-        return rho_tree, u_tree, force_tree
-
-    @partial(jit, static_argnums=(0,))
-    def macroscopic_velocity(self, f_tree, rho_tree, T=None, timestep=None):
-        """Compute force-corrected velocity with delayed buoyancy.
-
-        Parameters
-        ----------
-        f_tree (pytree of jax.numpy.ndarray): Component populations.
-        rho_tree (pytree of jax.numpy.ndarray): Component density fields.
-        T (jax.numpy.ndarray, optional): Temperature field for the thermal EOS.
-        timestep (int, optional): Current timestep; defaults to active gravity.
-
-        Returns
-        -------
-        pytree of jax.numpy.ndarray: Component velocity fields.
-        """
-        u_tree = super().macroscopic_velocity(f_tree, rho_tree, T=T)
-        if timestep is None:
-            timestep = gravity_relaxation_steps + 1
-        buoyancy_tree = self.compute_buoyancy_force(rho_tree, timestep)
-        return tree_map(lambda u, force, rho: u + 0.5 * force / rho, u_tree, buoyancy_tree, rho_tree)
-
-    def add_buoyancy(self, f_poststreaming_tree, f_postcollision_tree, timestep):
-        """Add the delayed density-relative buoyancy to the post-collision populations.
-
-        Exact-difference forcing f* += feq(rho, u + F / rho) - feq(rho, u) with F = (rho - mean(rho)) g (after
-        gravity_relaxation_steps), then the rest population is reset to f*_0 = rho - sum_(i>0) f*_i. Same formulas as
-        compute_buoyancy_force and equilibrium, evaluated per lattice direction so XLA fuses the whole update into one kernel
-        instead of building two full equilibrium arrays.
-
-        Parameters
-        ----------
-        f_poststreaming_tree (pytree of jax.numpy.ndarray): Pre-collision populations (rho and u are taken from them).
-        f_postcollision_tree (pytree of jax.numpy.ndarray): Post-collision populations.
-        timestep (int): Current timestep.
-
-        Returns
-        -------
-        pytree of jax.numpy.ndarray: Post-collision populations with the buoyancy applied.
-        """
-        dtype = self.precision_policy.compute_dtype
-        directions, weights = self._lattice_directions, self._lattice_weights
-        channels_tree = [[self.precision_policy.cast_to_compute(f[..., i]) for i in range(self.q)] for f in f_poststreaming_tree]
-        rho_tree = [sum(channels) for channels in channels_tree]
-        rho_average = reduce(operator.add, rho_tree).mean()
-        gravity_active = jnp.asarray(timestep > gravity_relaxation_steps, dtype=dtype)
-        out_tree = []
-        for channels, rho, f_post in zip(channels_tree, rho_tree, f_postcollision_tree, strict=True):
-            u = [_lattice_sum(directions, channels, axis) / rho for axis in range(self.dim)]
-            u_forced = [v + gravity_active * (rho - rho_average) * g / rho for v, g in zip(u, (0.0, -gravity), strict=True)]
-            usqr = 1.5 * sum(v * v for v in u)
-            usqr_forced = 1.5 * sum(v * v for v in u_forced)
-            out = []
-            for i, (direction, w) in enumerate(zip(directions, weights, strict=True)):
-                cu = 3.0 * _lattice_dot(direction, u)
-                cu_forced = 3.0 * _lattice_dot(direction, u_forced)
-                feq = rho * w * (1.0 + cu * (1.0 + 0.5 * cu) - usqr)
-                feq_forced = rho * w * (1.0 + cu_forced * (1.0 + 0.5 * cu_forced) - usqr_forced)
-                out.append(self.precision_policy.cast_to_compute(f_post[..., i]) + feq_forced - feq)
-            out[0] = rho - sum(out[1:])
-            out_tree.append(self.stack_populations([self.precision_policy.cast_to_output(o) for o in out]))
-        return out_tree
-
-    # post_collision returns stack_populations stacks (see LBMBase.post_collision)
-    post_collision_per_direction = True
-
-    def post_collision(self, f_postcollision_tree, f_poststreaming_tree, timestep):
-        """Apply the delayed buoyancy to the post-collision populations (see add_buoyancy)."""
-        return self.add_buoyancy(f_poststreaming_tree, f_postcollision_tree, timestep)
+    @partial(method_jit, static_argnums=(0,))
+    def collision(self, fin_tree, T=None):
+        f = self.zou_he_walls(self.precision_policy.cast_to_compute(fin_tree[0]))
+        rho, ux, uy, Fx, Fy, Fmx, Fmy, psi = self.li_fields(f, T)
+        nu = nu_v + (jnp.clip(rho, rho_g, rho_l) - rho_g) / (rho_l - rho_g) * (nu_l - nu_v)
+        s_nu = 1.0 / (3.0 * nu + 0.5)
+        u2 = ux * ux + uy * uy
+        uF = ux * Fx + uy * Fy
+        mechanical = sigma * (Fmx * Fmx + Fmy * Fmy) / (psi * psi + 1e-30)
+        meq = jnp.stack([rho, rho * (-2 + 3 * u2), rho * (1 - 3 * u2), rho * ux, -rho * ux, rho * uy, -rho * uy,
+                         rho * (ux * ux - uy * uy), rho * ux * uy], -1)  # fmt: skip
+        S = jnp.stack([jnp.zeros_like(rho), 6 * uF + mechanical / (1 / s_e - 0.5), -6 * uF - mechanical / (1 / s_zeta - 0.5),
+                       Fx, -Fx, Fy, -Fy, 2 * (ux * Fx - uy * Fy), ux * Fy + uy * Fx], -1)  # fmt: skip
+        s = jnp.stack([jnp.full_like(rho, v) for v in (s_rho, s_e, s_zeta, s_j, s_q, s_j, s_q)] + [s_nu, s_nu], -1)
+        M = jnp.asarray(M_np, f.dtype)
+        M_inv = jnp.asarray(np.linalg.inv(M_np), f.dtype)
+        m = f @ M.T
+        m_post = m - s * (m - meq) + (1.0 - 0.5 * s) * S
+        return [self.precision_policy.cast_to_output(m_post @ M_inv.T)]
 
 
 class PoolBoiling(MultiphaseThermal):
@@ -205,169 +131,117 @@ class PoolBoiling(MultiphaseThermal):
         self.initial_mass = None
 
     def initialize_temperature_field(self):
-        temperature = T_sat * np.ones((nx, ny, 1))
-        rng = np.random.default_rng(temperature_disturbance_seed)
-        temperature[:, 1, 0] += rng.normal(0.0, temperature_disturbance_std * T_sat, size=nx)
-        return temperature
+        T = T_sat * np.ones((nx, ny, 1))
+        T[:, 0, 0] = T_bottom
+        return T
 
     def set_thermal_boundary_conditions(self):
-        self.thermal_BCs = []
-        bbox = self.fluid_solver.bounding_box_indices
-        # Superheated bottom wall and saturated top wall.
-        self.thermal_BCs.append(DirichletTemperature(tuple(bbox["bottom"].T), prescribed=T_bottom))
-        self.thermal_BCs.append(DirichletTemperature(tuple(bbox["top"].T), prescribed=T_top))
+        x = np.arange(nx)
+        self.thermal_BCs = [
+            DirichletTemperature((x, np.zeros(nx, int)), prescribed=T_bottom[:, None]),
+            DirichletTemperature((x, np.full(nx, ny - 1)), prescribed=T_top),
+        ]
+
+    def fields_for_temperature(self, state_tree, T):
+        """rho and v at the t level (Eq. (6)), from the post-streaming populations of this step."""
+        fluid = self.fluid_solver
+        f = fluid.zou_he_walls(self.precision_policy.cast_to_compute(fluid.stream(state_tree[0])))
+        rho, ux, uy, *_ = fluid.li_fields(f, T)
+        return [rho[..., None]], [jnp.stack([ux, uy], -1)]
 
     @partial(jit, static_argnums=(0, 4))
     def step(self, T_prev, state_tree, timestep, return_fpost=False):
-        """
-        Advance the coupled fields with timestep-aware buoyancy.
-
-        Parameters
-        ----------
-        T_prev (jax.numpy.ndarray): Temperature field from the previous step.
-        state_tree (list of PopulationState): Fluid states (see Multiphase.step).
-        timestep (int): Current simulation timestep.
-        return_fpost (bool, optional): Whether to return post-collision populations.
-
-        Returns
-        -------
-        tuple: Temperature, fluid states, and optional post-collision populations.
-        """
-        T = self.precision_policy.cast_to_compute(T_prev)
-        T = self.apply_bc(T, timestep)
-        fluid = self.fluid_solver
-        f_poststreaming_tree = [fluid.stream(state) for state in state_tree]
-        rho_tree, u_tree, force_tree = fluid.force_corrected_fields(f_poststreaming_tree, T, timestep)
-
-        # The collision reuses force_tree (same populations and temperature): the fluid step and its collision are traced
-        # inline here, so the shared force belongs to this trace
-        fluid_step = type(fluid).step.__wrapped__
-        collision = type(fluid).collision.__wrapped__
-        fluid._shared_force = force_tree
-        fluid.collision = lambda fin_tree, T=None: collision(fluid, fin_tree, T=T)
-        try:
-            state_tree, f_postcollision_tree = fluid_step(fluid, state_tree, timestep, return_fpost, T)
-        finally:
-            fluid._shared_force = None
-            del fluid.collision
-        T = self._advance_temperature(T, timestep, rho_tree, u_tree)
-        T = self.apply_bc(T, timestep)
+        T = self.apply_bc(self.precision_policy.cast_to_compute(T_prev), timestep)
+        rho_tree, u_tree = self.fields_for_temperature(state_tree, T)
+        state_tree, f_postcollision_tree = self.fluid_solver.step(state_tree, timestep, return_fpost, T)
+        T = self.apply_bc(self._advance_temperature(T, timestep, rho_tree, u_tree), timestep)
         return self.precision_policy.cast_to_output(T), state_tree, f_postcollision_tree
 
-    @partial(jit, static_argnums=(0,), inline=True)
-    def RHS(self, T, rho_tree, u_tree):
-        """
-        Evaluate the phase-change energy equation with K = rho c_v chi.
-
-        Parameters
-        ----------
-        T (jax.numpy.ndarray): Temperature field.
-        rho_tree (pytree of jax.numpy.ndarray): Component density fields.
-        u_tree (pytree of jax.numpy.ndarray): Component velocity fields.
-
-        Returns
-        -------
-        jax.numpy.ndarray: Temperature time derivative.
-        """
-        return self.RHS_prepared(T, self.prepare_RHS(rho_tree, u_tree))
+    def update_macroscopic_output(self, f_tree, T):
+        fluid = self.fluid_solver
+        f = fluid.zou_he_walls(self.precision_policy.cast_to_compute(f_tree[0]))
+        rho, ux, uy, *_ = fluid.li_fields(f, self.precision_policy.cast_to_compute(T))
+        return [rho[..., None]], [jnp.stack([ux, uy], -1)]
 
     def prepare_RHS(self, rho_tree, u_tree):
-        """T-independent parts of RHS, evaluated once per time step (they are frozen over the Runge-Kutta substeps)."""
+        """T-independent parts of Eq. (18), frozen over the Runge-Kutta stages:
+        RHS = (-v + grad(lambda) / (rho c_v)) . grad T + chi lap T - T (dp_EOS/dT) div v / (rho c_v), lambda = rho c_v chi."""
         rho = self.fluid_solver.compute_total_density(rho_tree)
         u = self.fluid_solver.compute_total_velocity(rho_tree, u_tree)
-        # Force-corrected velocities on solid wall nodes are not fluid
-        # velocities and must not enter advection or the phase-change source.
-        u = u.at[:, (0, -1), :].set(0.0)
-        conductivity = rho * self.thermal_diffusivity_factor
-        # Regrouped coefficients, so each Runge-Kutta stage reads as few fields as possible (see Thermal.prepare_RHS):
-        # RHS = v . grad T + a lap T - T dp_EOS/dT w (+ S / (rho c_v))
+        u = u.at[:, (0, -1), :].set(0.0)  # no-slip walls
+        conductivity = rho * self.c_v * self.thermal_diffusivity_factor  # lambda = rho c_v chi
         rho_c_v = rho * self.c_v
         velocity = -u + self.grad_x(conductivity) / rho_c_v
         diffusivity = conductivity / rho_c_v
         expansion = self.divergence_x(u) / rho_c_v
         return rho_tree, velocity, diffusivity, expansion, None if self._uses_default_source() else rho_c_v
 
-    def RHS_prepared(self, T, prepared):
-        """RHS from the output of prepare_RHS (same formula as RHS, terms regrouped)."""
-        rho_tree, velocity, diffusivity, expansion, rho_c_v = prepared
-        grad_T, lap_T = self.grad_and_laplacian(T)
-        dp_eos_dT = reduce(operator.add, self.fluid_solver.eos.dp_eos_dT(rho_tree, T))
-        rhs = jnp.sum(velocity * grad_T, axis=-1, keepdims=True) + diffusivity * lap_T - T * dp_eos_dT * expansion
-        if rho_c_v is not None:
-            rhs = rhs + self.source(T) / rho_c_v
-        return rhs
-
     def output_data(self, **kwargs):
         timestep = kwargs["timestep"]
         rho = np.array(kwargs["rho"][0][0, ..., 0])
         u = np.array(kwargs["u"][0][0, ...])
         T = np.array(kwargs["T"][0, ..., 0])
-        # Do not export force-corrected diagnostic velocities on solid walls.
         u[:, (0, -1), :] = 0.0
         if not np.isfinite(rho).all() or not np.isfinite(T).all():
             logger.info(f"Simulation diverged at timestep {timestep}.")
             self.stop_simulation = True
             return
-
         mass = float(rho.sum(dtype=np.float64))
         if self.initial_mass is None:
             self.initial_mass = mass
         relative_mass_error = abs(mass - self.initial_mass) / self.initial_mass
-        vapor_fraction = float(np.mean(rho < 0.5 * (rho_l + rho_g)))
+        # wall heat flux q = -lambda dT/dy at the heated wall (one-sided difference), averaged over the wall
+        q_wall = float(np.mean(-rho[:, 0] * specific_heat * thermal_diffusivity_factor * (T[:, 1] - T[:, 0])))
         fields = {"rho": rho, "u_x": u[..., 0], "u_y": u[..., 1], "T": T}
         save_fields_hdf5_xdmf(timestep, fields, output_dir, prefix="pool_boiling")
-        # save_fields_vtk(timestep, fields, output_dir)
         logger.info(
-            f"timestep {timestep}: vapor fraction = {vapor_fraction:.4f}, "
-            f"T/Tc = {T.min() / Tc:.4f}/{T.max() / Tc:.4f}, mass error = {relative_mass_error:.2e}"
+            f"timestep {timestep}: wall heat flux = {q_wall:.3e}, T/Tc = {T.min() / Tc:.4f}/{T.max() / Tc:.4f}, "
+            f"max |u| = {np.hypot(u[..., 0], u[..., 1]).max():.3e}, mass error = {relative_mass_error:.2e}"
         )
 
 
 if __name__ == "__main__":
-    precision = "f32/f32"
-    nx = 400
-    ny = 200
+    precision = "f64/f64"
+    nx = 600
+    ny = 151  # L_y = 150: wall nodes at y = 0 and y = 150
+    h_liquid = 90
 
-    h_liquid = int(0.6 * ny)
-    temperature_disturbance_seed = 0
-    temperature_disturbance_std = 0.07
-    gravity_relaxation_steps = 1000
-    contact_angle = np.deg2rad(60.0)
-
-    # Peng-Robinson saturation state used by the reference pool-boiling case.
-    a = 2 / 49
+    # Peng-Robinson EOS, Eq. (21)
+    a = 3 / 49
     b = 2 / 21
     R = 1.0
     pr_omega = 0.344
-    Tc = 0.0729190375
+    Tc = 0.0778 / 0.45724 * a / (b * R)
     T_sat = 0.86 * Tc
-    latent_heat = 0.3813
-    specific_heat = 6.0
-    jacob_number = 0.22
-    T_bottom = T_sat + jacob_number * latent_heat / specific_heat
+    rho_l = 6.4989  # coexistence densities at 0.86 Tc (Maxwell construction)
+    rho_g = 0.3797
+
+    wall_superheat = 0.0137  # dT = T_b - T_s, lattice units (Fig. 1 of the paper)
+    fluctuation = 0.01  # fixed random perturbation of the heater temperature, fraction of dT
+    rng = np.random.default_rng(0)
+    T_bottom = T_sat + wall_superheat * (1.0 + fluctuation * rng.uniform(-1.0, 1.0, nx))
     T_top = T_sat
 
-    rho_l = 6.499210784
-    rho_g = 0.379598891
-
+    specific_heat = 6.0
+    thermal_diffusivity_factor = 0.028 / specific_heat  # chi, with c_v chi = 0.028 (lambda = 0.028 rho)
     gravity = 3e-5
-    thermal_diffusivity_factor = 0.028
-    shear_relaxation = 1.25
+    nu_l, nu_v = 0.1, 0.5 / 3.0
+    sigma = 1.2
+    s_rho, s_e, s_zeta, s_j, s_q = 1.0, 0.8, 0.8, 1.0, 1.1
 
-    # D2Q9 orthogonal moment basis (same as the isothermal MRT droplet_2d example)
+    # D2Q9 orthogonal moment basis (rho, e, zeta, j_x, q_x, j_y, q_y, p_xx, p_xy), m_eq of Eq. (5)
     e = LatticeD2Q9().c.T
     en = np.linalg.norm(e, axis=1)
-
-    M = np.zeros((9, 9))
-    M[0, :] = en**0
-    M[1, :] = -4 * en**0 + 3 * en**2
-    M[2, :] = 4 * en**0 - (21 / 2) * en**2 + (9 / 2) * en**4
-    M[3, :] = e[:, 0]
-    M[4, :] = (-5 * en**0 + 3 * en**2) * e[:, 0]
-    M[5, :] = e[:, 1]
-    M[6, :] = (-5 * en**0 + 3 * en**2) * e[:, 1]
-    M[7, :] = e[:, 0] ** 2 - e[:, 1] ** 2
-    M[8, :] = e[:, 0] * e[:, 1]
+    M_np = np.zeros((9, 9))
+    M_np[0, :] = en**0
+    M_np[1, :] = -4 * en**0 + 3 * en**2
+    M_np[2, :] = 4 * en**0 - (21 / 2) * en**2 + (9 / 2) * en**4
+    M_np[3, :] = e[:, 0]
+    M_np[4, :] = (-5 * en**0 + 3 * en**2) * e[:, 0]
+    M_np[5, :] = e[:, 1]
+    M_np[6, :] = (-5 * en**0 + 3 * en**2) * e[:, 1]
+    M_np[7, :] = e[:, 0] ** 2 - e[:, 1] ** 2
+    M_np[8, :] = e[:, 0] * e[:, 1]
 
     eos = PengRobinson(a=[a], b=[b], R=[R], pr_omega=[pr_omega], temperature_field_type="thermal")
     kwargs = {
@@ -379,20 +253,19 @@ if __name__ == "__main__":
         "g_kkprime": -1.0 * np.ones((1, 1)),
         "EOS": eos,
         "body_force": None,
-        "lambda_": [0.27**0.5],  # k = lambda_**2 = 0.27
-        "M": [M],
-        "s_rho": [0.0],
-        "s_e": [0.8],
-        "s_eta": [1.0],
-        "s_j": [0.0],
-        "s_q": [1.0],
-        "s_v": [shear_relaxation],
+        "lambda_": [1.0],
+        "M": [M_np],
+        "s_rho": [s_rho],
+        "s_e": [s_e],
+        "s_eta": [s_zeta],
+        "s_j": [s_j],
+        "s_q": [s_q],
+        "s_v": [1.0 / (3.0 * nu_l + 0.5)],  # unused: PoolFluid.collision relaxes the shear moments with s_nu(rho)
         "kappa": [0.0],
         "precision": precision,
         "io_rate": 1000,
         "print_info_rate": 1000,
         "checkpoint_rate": 0,
-        "wetting_formulation": "geometric",
     }
     fluid = PoolFluid(**kwargs)
 
@@ -401,7 +274,7 @@ if __name__ == "__main__":
         "specific_heat": specific_heat,
         "thermal_conductivity": 1.0,
         "thermal_diffusivity_factor": thermal_diffusivity_factor,
-        "rk_substeps": 2,
+        "rk_substeps": 1,
     }
     sim = PoolBoiling(**thermal_kwargs)
-    sim.run(800000)
+    sim.run(40000)
