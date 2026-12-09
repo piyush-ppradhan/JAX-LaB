@@ -207,6 +207,8 @@ title [MLUPs/s] - D3Q19, FP32/FP32
 dateFormat X
 axisFormat %s
 
+section 8x A100 PCIe 40GB
+	59360 :Nvidia, 0, 59360
 section 6x A100 PCIe 40GB
 	44600 :Nvidia, 0, 44600
 section 4x A100 PCIe 40GB
@@ -216,6 +218,8 @@ section 2x A100 PCIe 40GB
 section 1x A100 PCIe 40GB
 	8351 :Nvidia, 0, 8351
 
+section 8x V100S PCIe 32GB
+	39260 :Nvidia, 0, 39260
 section 6x V100S PCIe 32GB
 	29500 :Nvidia, 0, 29500
 section 4x V100S PCIe 32GB
@@ -227,6 +231,8 @@ section 1x V100S PCIe 32GB
 
 section 8x A40 48GB
 	21568 :Nvidia, 0, 21568
+section 6x A40 48GB
+	16180 :Nvidia, 0, 16180
 section 4x A40 48GB
 	10790 :Nvidia, 0, 10790
 section 2x A40 48GB
@@ -236,6 +242,8 @@ section 1x A40 48GB
 
 section 8x Quadro RTX 8000 48GB
 	14205 :Nvidia, 0, 14205
+section 6x Quadro RTX 8000 48GB
+	10690 :Nvidia, 0, 10690
 section 4x Quadro RTX 8000 48GB
 	7168 :Nvidia, 0, 7168
 section 2x Quadro RTX 8000 48GB
@@ -275,6 +283,8 @@ title [MLUPs/s] - D3Q19, FP32/FP32
 dateFormat X
 axisFormat %s
 
+section 8x A100 PCIe 40GB
+	26970 :Nvidia, 0, 26970
 section 6x A100 PCIe 40GB
 	20250 :Nvidia, 0, 20250
 section 4x A100 PCIe 40GB
@@ -284,6 +294,8 @@ section 2x A100 PCIe 40GB
 section 1x A100 PCIe 40GB
 	4066 :Nvidia, 0, 4066
 
+section 8x V100S PCIe 32GB
+	15720 :Nvidia, 0, 15720
 section 6x V100S PCIe 32GB
 	11800 :Nvidia, 0, 11800
 section 4x V100S PCIe 32GB
@@ -295,6 +307,8 @@ section 1x V100S PCIe 32GB
 
 section 8x A40 48GB
 	10619 :Nvidia, 0, 10619
+section 6x A40 48GB
+	7970 :Nvidia, 0, 7970
 section 4x A40 48GB
 	5318 :Nvidia, 0, 5318
 section 2x A40 48GB
@@ -304,10 +318,164 @@ section 1x A40 48GB
 
 section 8x Quadro RTX 8000 48GB
 	6033 :Nvidia, 0, 6033
+section 6x Quadro RTX 8000 48GB
+	4530 :Nvidia, 0, 4530
 section 4x Quadro RTX 8000 48GB
 	3028 :Nvidia, 0, 3028
 section 2x Quadro RTX 8000 48GB
 	1565 :Nvidia, 0, 1565
+section 1x Quadro RTX 8000 48GB
+	852 :Nvidia, 0, 852
+
+```
+### Single-Phase (BGK, lid-driven cavity): multi-GPU (strong scaling)
+```mermaid
+---
+config:
+    themeVariables: {
+        sectionBkgColor: "#99999999",
+        altSectionBkgColor: "#00000000",
+        titleColor: "#AFAFAF",
+        textColor: "#AFAFAF",
+        taskTextColor: "black",
+        taskBorderColor: "#487E3A"
+    }
+    themeCSS: >
+        [id$="Nvidia"] { fill: #76B900; stroke: #76B900 }
+    gantt:
+        titleTopMargin: 42
+        topPadding: 70
+        leftPadding: 260
+        rightPadding: 5
+        sectionFontSize: 20
+        fontSize: 20
+        barHeight: 20
+        barGap: 3
+        numberSectionStyles: 2
+---
+gantt
+
+title [MLUPs/s] - D3Q19, FP32/FP32
+dateFormat X
+axisFormat %s
+
+section 8x A100 PCIe 40GB
+	43710 :Nvidia, 0, 43710
+section 6x A100 PCIe 40GB
+	34440 :Nvidia, 0, 34440
+section 4x A100 PCIe 40GB
+	25170 :Nvidia, 0, 25170
+section 2x A100 PCIe 40GB
+	13681 :Nvidia, 0, 13681
+section 1x A100 PCIe 40GB
+	8351 :Nvidia, 0, 8351
+
+section 8x V100S PCIe 32GB
+	29030 :Nvidia, 0, 29030
+section 6x V100S PCIe 32GB
+	22870 :Nvidia, 0, 22870
+section 4x V100S PCIe 32GB
+	16710 :Nvidia, 0, 16710
+section 2x V100S PCIe 32GB
+	9086 :Nvidia, 0, 9086
+section 1x V100S PCIe 32GB
+	5366 :Nvidia, 0, 5366
+
+section 8x A40 48GB
+	16730 :Nvidia, 0, 16730
+section 6x A40 48GB
+	13130 :Nvidia, 0, 13130
+section 4x A40 48GB
+	9523 :Nvidia, 0, 9523
+section 2x A40 48GB
+	5191 :Nvidia, 0, 5191
+section 1x A40 48GB
+	2807 :Nvidia, 0, 2807
+
+section 8x Quadro RTX 8000 48GB
+	11175 :Nvidia, 0, 11175
+section 6x Quadro RTX 8000 48GB
+	8840 :Nvidia, 0, 8840
+section 4x Quadro RTX 8000 48GB
+	6510 :Nvidia, 0, 6510
+section 2x Quadro RTX 8000 48GB
+	3529 :Nvidia, 0, 3529
+section 1x Quadro RTX 8000 48GB
+	1853 :Nvidia, 0, 1853
+
+```
+### Multiphase (MRT, Peng-Robinson droplet with wetting): multi-GPU (strong scaling)
+```mermaid
+---
+config:
+    themeVariables: {
+        sectionBkgColor: "#99999999",
+        altSectionBkgColor: "#00000000",
+        titleColor: "#AFAFAF",
+        textColor: "#AFAFAF",
+        taskTextColor: "black",
+        taskBorderColor: "#487E3A"
+    }
+    themeCSS: >
+        [id$="Nvidia"] { fill: #76B900; stroke: #76B900 }
+    gantt:
+        titleTopMargin: 42
+        topPadding: 70
+        leftPadding: 260
+        rightPadding: 5
+        sectionFontSize: 20
+        fontSize: 20
+        barHeight: 20
+        barGap: 3
+        numberSectionStyles: 2
+---
+gantt
+
+title [MLUPs/s] - D3Q19, FP32/FP32
+dateFormat X
+axisFormat %s
+
+section 8x A100 PCIe 40GB
+	20530 :Nvidia, 0, 20530
+section 6x A100 PCIe 40GB
+	16100 :Nvidia, 0, 16100
+section 4x A100 PCIe 40GB
+	11670 :Nvidia, 0, 11670
+section 2x A100 PCIe 40GB
+	6278 :Nvidia, 0, 6278
+section 1x A100 PCIe 40GB
+	4066 :Nvidia, 0, 4066
+
+section 8x V100S PCIe 32GB
+	13020 :Nvidia, 0, 13020
+section 6x V100S PCIe 32GB
+	10220 :Nvidia, 0, 10220
+section 4x V100S PCIe 32GB
+	7410 :Nvidia, 0, 7410
+section 2x V100S PCIe 32GB
+	3983 :Nvidia, 0, 3983
+section 1x V100S PCIe 32GB
+	2313 :Nvidia, 0, 2313
+
+section 8x A40 48GB
+	7844 :Nvidia, 0, 7844
+section 6x A40 48GB
+	6140 :Nvidia, 0, 6140
+section 4x A40 48GB
+	4426 :Nvidia, 0, 4426
+section 2x A40 48GB
+	2388 :Nvidia, 0, 2388
+section 1x A40 48GB
+	1501 :Nvidia, 0, 1501
+
+section 8x Quadro RTX 8000 48GB
+	4899 :Nvidia, 0, 4899
+section 6x Quadro RTX 8000 48GB
+	3850 :Nvidia, 0, 3850
+section 4x Quadro RTX 8000 48GB
+	2808 :Nvidia, 0, 2808
+section 2x Quadro RTX 8000 48GB
+	1505 :Nvidia, 0, 1505
 section 1x Quadro RTX 8000 48GB
 	852 :Nvidia, 0, 852
 
