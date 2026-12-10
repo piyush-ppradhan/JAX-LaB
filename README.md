@@ -208,7 +208,7 @@ dateFormat X
 axisFormat %s
 
 section 8x A100 PCIe 40GB
-	59360 :Nvidia, 0, 59360
+	59090 :Nvidia, 0, 59090
 section 6x A100 PCIe 40GB
 	44600 :Nvidia, 0, 44600
 section 4x A100 PCIe 40GB
@@ -218,8 +218,6 @@ section 2x A100 PCIe 40GB
 section 1x A100 PCIe 40GB
 	8351 :Nvidia, 0, 8351
 
-section 8x V100S PCIe 32GB
-	39260 :Nvidia, 0, 39260
 section 6x V100S PCIe 32GB
 	29500 :Nvidia, 0, 29500
 section 4x V100S PCIe 32GB
@@ -243,7 +241,7 @@ section 1x A40 48GB
 section 8x Quadro RTX 8000 48GB
 	14205 :Nvidia, 0, 14205
 section 6x Quadro RTX 8000 48GB
-	10690 :Nvidia, 0, 10690
+	10787 :Nvidia, 0, 10787
 section 4x Quadro RTX 8000 48GB
 	7168 :Nvidia, 0, 7168
 section 2x Quadro RTX 8000 48GB
@@ -284,7 +282,7 @@ dateFormat X
 axisFormat %s
 
 section 8x A100 PCIe 40GB
-	26970 :Nvidia, 0, 26970
+	26860 :Nvidia, 0, 26860
 section 6x A100 PCIe 40GB
 	20250 :Nvidia, 0, 20250
 section 4x A100 PCIe 40GB
@@ -294,8 +292,6 @@ section 2x A100 PCIe 40GB
 section 1x A100 PCIe 40GB
 	4066 :Nvidia, 0, 4066
 
-section 8x V100S PCIe 32GB
-	15720 :Nvidia, 0, 15720
 section 6x V100S PCIe 32GB
 	11800 :Nvidia, 0, 11800
 section 4x V100S PCIe 32GB
@@ -319,7 +315,7 @@ section 1x A40 48GB
 section 8x Quadro RTX 8000 48GB
 	6033 :Nvidia, 0, 6033
 section 6x Quadro RTX 8000 48GB
-	4530 :Nvidia, 0, 4530
+	4570 :Nvidia, 0, 4570
 section 4x Quadro RTX 8000 48GB
 	3028 :Nvidia, 0, 3028
 section 2x Quadro RTX 8000 48GB
@@ -362,7 +358,7 @@ axisFormat %s
 section 8x A100 PCIe 40GB
 	43710 :Nvidia, 0, 43710
 section 6x A100 PCIe 40GB
-	34440 :Nvidia, 0, 34440
+	35710 :Nvidia, 0, 35710
 section 4x A100 PCIe 40GB
 	25170 :Nvidia, 0, 25170
 section 2x A100 PCIe 40GB
@@ -370,10 +366,8 @@ section 2x A100 PCIe 40GB
 section 1x A100 PCIe 40GB
 	8351 :Nvidia, 0, 8351
 
-section 8x V100S PCIe 32GB
-	29030 :Nvidia, 0, 29030
 section 6x V100S PCIe 32GB
-	22870 :Nvidia, 0, 22870
+	23720 :Nvidia, 0, 23720
 section 4x V100S PCIe 32GB
 	16710 :Nvidia, 0, 16710
 section 2x V100S PCIe 32GB
@@ -395,7 +389,7 @@ section 1x A40 48GB
 section 8x Quadro RTX 8000 48GB
 	11175 :Nvidia, 0, 11175
 section 6x Quadro RTX 8000 48GB
-	8840 :Nvidia, 0, 8840
+	9499 :Nvidia, 0, 9499
 section 4x Quadro RTX 8000 48GB
 	6510 :Nvidia, 0, 6510
 section 2x Quadro RTX 8000 48GB
@@ -438,7 +432,7 @@ axisFormat %s
 section 8x A100 PCIe 40GB
 	20530 :Nvidia, 0, 20530
 section 6x A100 PCIe 40GB
-	16100 :Nvidia, 0, 16100
+	16740 :Nvidia, 0, 16740
 section 4x A100 PCIe 40GB
 	11670 :Nvidia, 0, 11670
 section 2x A100 PCIe 40GB
@@ -446,10 +440,8 @@ section 2x A100 PCIe 40GB
 section 1x A100 PCIe 40GB
 	4066 :Nvidia, 0, 4066
 
-section 8x V100S PCIe 32GB
-	13020 :Nvidia, 0, 13020
 section 6x V100S PCIe 32GB
-	10220 :Nvidia, 0, 10220
+	10620 :Nvidia, 0, 10620
 section 4x V100S PCIe 32GB
 	7410 :Nvidia, 0, 7410
 section 2x V100S PCIe 32GB
@@ -471,7 +463,7 @@ section 1x A40 48GB
 section 8x Quadro RTX 8000 48GB
 	4899 :Nvidia, 0, 4899
 section 6x Quadro RTX 8000 48GB
-	3850 :Nvidia, 0, 3850
+	4157 :Nvidia, 0, 4157
 section 4x Quadro RTX 8000 48GB
 	2808 :Nvidia, 0, 2808
 section 2x Quadro RTX 8000 48GB
@@ -523,8 +515,8 @@ Extras can be combined, e.g. `pip install "jax-lab[cuda13,io]"`.
 ### Development install
 To work on JAX-LaB itself or run the bundled examples, install from source in editable mode:
 ```bash
-git clone https://github.com/piyush-ppradhan/JAX-LaB
-cd JAX-LaB
+git clone --depth 1 --single-branch -b multiphase https://github.com/piyush-ppradhan/jax-lab
+cd jax-lab
 pip install -e ".[dev,io]"
 ```
 
