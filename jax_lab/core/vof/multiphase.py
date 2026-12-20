@@ -5,6 +5,7 @@ Definition of the VoF class for simulating two-phase flows with the volume-of-fl
 import itertools
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial, reduce
 
 import jax
@@ -232,12 +233,15 @@ class VoF(LBMBase):
                 self._dense_m,
                 mesh=self.mesh,
                 in_specs=(plane_spec, plane_spec, field_spec, field_spec, tuple((P("x", None, None),) * 4 for _ in self._open_bc_data)),
-                out_specs=(plane_spec, plane_spec, field_spec, P()),
+                out_specs=(plane_spec, plane_spec, field_spec, P(), self._halo_spec()),
                 check_vma=False,
             )
         )
         # Band kernels per static band capacity (see _band_m), built on first use, and the capacity queued for the next step
         self._band_kernels = {}
+        # Band kernels compiled ahead of use for a capacity the band is about to need (see _prepare_capacity)
+        self._band_compiled = {}
+        self._compile_pool = ThreadPoolExecutor(max_workers=1)
         self._next_capacity = None
 
     @property
@@ -459,6 +463,8 @@ class VoF(LBMBase):
         # contact angle and ghost_contact_angle is set, the mean of their fluid neighbors otherwise)
         boundary = solid & any_fluid
         cells = np.argwhere(boundary).astype(np.int32)
+        # Whether a boundary cell has a fluid neighbor on another device: only then do their values need x-halos (see _interface_geometry_m)
+        self._boundary_halo = False
         if len(cells) == 0:
             cells = np.array([[self.nx - 1] + [0] * (self.dim - 1)], dtype=np.int32)
             ghost_normal, ghost_cot, fluid_dirs = np.zeros((1, self.dim)), np.zeros((1, 2)), np.full((1, 1), -1, dtype=np.int32)
@@ -477,6 +483,9 @@ class VoF(LBMBase):
             width = int(fluid_neighbor.sum(axis=1).max())
             order = np.argsort(~fluid_neighbor, axis=1, kind="stable")[:, :width]
             fluid_dirs = np.where(np.take_along_axis(fluid_neighbor, order, axis=1), order, -1).astype(np.int32)
+            nx_local = self.nx // self.n_devices
+            neighbor_x = (cells[:, :1] + np.asarray(self.c, dtype=np.int64)[0][None, :]) % self.nx
+            self._boundary_halo = bool(np.any(fluid_neighbor & (neighbor_x // nx_local != cells[:, :1] // nx_local)))
             local_cells, (local_normal, local_cot, local_dirs) = self._split_local_indices(cells, ghost_normal, ghost_cot, fluid_dirs)
             local_dirs[local_cells[..., 0] >= self.nx // self.n_devices] = -1
         return (
@@ -504,9 +513,20 @@ class VoF(LBMBase):
             value = value + weight * field[tuple(base[:, axis] + bit for axis, bit in enumerate(corner))][:, 0]
         return value
 
+    def _exchange_x(self, last, first):
+        """
+        Halo data from the x neighbors of a shard, periodic across devices: (the left neighbor's last, the right neighbor's first). When both
+        neighbors are the same device (two devices; or one), both travel in a single exchange: every exchange is a synchronizing collective
+        whose cost is mostly its latency.
+        """
+        if set(map(tuple, self.right_perm)) == set(map(tuple, self.left_perm)) and last.shape == first.shape and last.dtype == first.dtype:
+            both = self.send_right(jnp.stack((last, first)), "x")
+            return both[0], both[1]
+        return self.send_right(last, "x"), self.send_left(first, "x")
+
     def _x_halos(self, field):
         """x-halo planes of a local shard: the plane at x = -1 (left) and x = nx_local (right), periodic across devices."""
-        return self.send_right(field[-1:], "x"), self.send_left(field[:1], "x")
+        return self._exchange_x(field[-1:], field[:1])
 
     def _rolled(self, field, shift, halos=None):
         """
@@ -632,8 +652,8 @@ class VoF(LBMBase):
         neighbor_rest = tuple((safe[axis][:, None] + offsets[..., axis]) % eps.shape[axis] for axis in range(1, self.dim))
 
         def neutral(field):
-            # Mean of the fluid neighbors, with x-halo planes on several devices
-            if self.n_devices == 1:
+            # Mean of the fluid neighbors, with x-halo planes on several devices (when a fluid neighbor lies on another device)
+            if self.n_devices == 1 or not self._boundary_halo:
                 values = field[(neighbor_x % nx_local,) + neighbor_rest][..., 0]
             else:
                 left, right = self._x_halos(field)
@@ -707,6 +727,10 @@ class VoF(LBMBase):
         """Sharding of one population plane (one lattice direction over the shard), split along x."""
         return PartitionSpec("x", *([None] * (self.dim - 1)))
 
+    def _halo_spec(self):
+        """Sharding of the stacked x-halo slabs of a shard (directions, 1, ...), one slab per device along x."""
+        return PartitionSpec(None, "x", *([None] * (self.dim - 1)))
+
     def _band_kernel(self, capacity):
         """Jitted shard_map of _band_m for a static band capacity (one compiled kernel per capacity, built on first use)."""
         if capacity not in self._band_kernels:
@@ -720,7 +744,7 @@ class VoF(LBMBase):
                 shard_map(
                     partial(self._band_m, capacity=capacity),
                     mesh=self.mesh,
-                    in_specs=(plane_spec,) * 4 + (field_spec,) * n_state + shift_spec + (field_spec,) * 2 + (P(),),
+                    in_specs=(plane_spec,) * 4 + (self._halo_spec(),) + (field_spec,) * n_state + shift_spec + (field_spec,) * 2 + (P(),),
                     out_specs=(plane_spec, plane_spec) + (field_spec,) * n_state + shift_spec,
                     check_vma=False,
                 ),
@@ -730,22 +754,29 @@ class VoF(LBMBase):
 
     def _band_capacity_for(self, count):
         """
-        Static row capacity for count rows: the smallest of 1, 1.25, 1.5, 1.75 or 2 times a power of two that fits, at least 1024. A
-        capacity above half the shard is the whole shard: compacting to it saves little, and every distinct capacity is a separate
-        compilation of the step (on small domains the band would otherwise switch between the 1024 floor and the shard size).
+        Static row capacity for count rows: the smallest power of two that fits, at least 1024. Every distinct capacity is a separate
+        compilation of the band kernel, so the capacities are few (one per doubling of the band) and the next one is compiled ahead of
+        use (see _prepare_capacity). A capacity above half the shard is the whole shard: compacting to it saves little (on small domains
+        the band would otherwise switch between the 1024 floor and the shard size).
         """
         size = self.nx * self.ny * (self.nz if self.dim == 3 else 1) // self.n_devices
-        base = 2 ** int(np.floor(np.log2(max(count, 1))))
-        capacity = max(1024, next(int(base * factor) for factor in (1.0, 1.25, 1.5, 1.75, 2.0) if base * factor >= count))
+        capacity = max(1024, 2 ** int(np.ceil(np.log2(max(count, 1)))))
         return int(size if 2 * capacity > size else capacity)
 
     def _halo_slabs(self, planes):
-        """x-halo slabs of every population plane of a shard: the plane at x = -1 (left) and x = nx_local (right), periodic across devices."""
-        edges = jnp.stack([p[-1:] for p in planes])
-        left = self.send_right(edges, "x")
-        edges = jnp.stack([p[:1] for p in planes])
-        right = self.send_left(edges, "x")
-        return list(left), list(right)
+        """
+        x-halo slabs of the population planes of a shard that stream across its x boundaries (pull streaming): the plane at x = -1 (left) of
+        the directions with c_x = 1 and the plane at x = nx_local (right) of those with c_x = -1, periodic across devices; None for the
+        other directions, which never read them.
+        """
+        left, right = [None] * len(planes), [None] * len(planes)
+        to_right = [i for i, d in enumerate(self._lattice_directions) if d[0] == 1]
+        to_left = [i for i, d in enumerate(self._lattice_directions) if d[0] == -1]
+        from_left, from_right = self._exchange_x(jnp.stack([planes[i][-1:] for i in to_right]), jnp.stack([planes[i][:1] for i in to_left]))
+        for out, index, slabs in ((left, to_right, from_left), (right, to_left, from_right)):
+            for i, slab in zip(index, slabs, strict=True):
+                out[i] = slab
+        return left, right
 
     def _pull_planes(self, planes, left, right):
         """Streamed populations f_i(x - c_i) of every plane of a shard (pull streaming), fused into their consumer (see _rolled)."""
@@ -763,7 +794,12 @@ class VoF(LBMBase):
             rest = tuple((coords[axis] - direction[axis]) % plane.shape[axis] for axis in range(1, self.dim))
             inside = plane[(jnp.clip(source_x, 0, nx_local - 1),) + rest]
             zero = jnp.zeros_like(source_x)
-            columns.append(jnp.where(source_x < 0, l[(zero,) + rest], jnp.where(source_x >= nx_local, r[(zero,) + rest], inside)))
+            # Only the side the direction streams from has a halo (see _halo_slabs)
+            if direction[0] == 1:
+                inside = jnp.where(source_x < 0, l[(zero,) + rest], inside)
+            elif direction[0] == -1:
+                inside = jnp.where(source_x >= nx_local, r[(zero,) + rest], inside)
+            columns.append(inside)
         return jnp.stack(columns, axis=-1)
 
     @staticmethod
@@ -796,8 +832,9 @@ class VoF(LBMBase):
 
         Returns
         -------
-        (tuple): New planes of both lattices, the band (..., 1; 1 for interface cells, 2 for their gas and liquid neighbors), and the largest
-        numbers of interface and neighbor cells over all shards.
+        (tuple): New planes of both lattices, the band (packed bits of the interface cells and of their gas and liquid neighbors, see
+        _band_bits), the largest numbers of interface and neighbor cells over all shards, and the x-halo slabs of both lattices (left and
+        right, stacked over the directions that stream across, see _halo_slabs).
         """
         dtype = self.precision_policy.compute_dtype
         rest = np.asarray(self.lattice.w, dtype=np.float64)
@@ -821,14 +858,61 @@ class VoF(LBMBase):
         for phase, data in zip(self._open_bc_phases, open_bcs, strict=True):
             lattices[phase]["new"] = self._open_boundary_rows(lattices[phase], phase, cell, *data)
 
-        interface = flags == INTERFACE
-        near = self._stencil_sum(interface.astype(dtype), [1.0 if any(d) else 0.0 for d in self._lattice_directions]) > 0.0
-        band = jnp.where(interface, 1, jnp.where(near & (flags != SOLID), 2, 0)).astype(jnp.int8)
-        count = jax.lax.pmax(jnp.stack((jnp.sum(band == 1, dtype=jnp.int32), jnp.sum(band == 2, dtype=jnp.int32))), "x")
+        band = self._band_bits(flags[..., 0])
+        count = jax.lax.pmax(jnp.sum(jax.lax.population_count(band), axis=tuple(range(self.dim)), dtype=jnp.int32), "x")
         cast = self.precision_policy.cast_to_output
-        return tuple(cast(p) for p in lattices[0]["new"]), tuple(cast(p) for p in lattices[1]["new"]), band, count
+        # The x-halo slabs of the populations this step streamed from, which the band part reads as well (see _band_m)
+        halos = tuple(jnp.stack([h for h in lattice[side] if h is not None]) for lattice in lattices for side in ("left", "right"))
+        return tuple(cast(p) for p in lattices[0]["new"]), tuple(cast(p) for p in lattices[1]["new"]), band, count, halos
 
-    def _band_m(self, P_l, P_g, new_l, new_g, mass, flags, eps, *rest, capacity):
+    def _pack_bits(self, mask):
+        """Boolean field of a local shard packed into uint32 words of 32 cells along the last axis, shape (..., words), padding bits zero."""
+        n = mask.shape[-1]
+        n_words = -(-n // 32)
+        if n_words * 32 != n:
+            mask = jnp.pad(mask, [(0, 0)] * (mask.ndim - 1) + [(0, n_words * 32 - n)])
+        mask = mask.reshape(mask.shape[:-1] + (n_words, 32)).astype(jnp.uint32)
+        return jnp.sum(mask << jnp.arange(32, dtype=jnp.uint32), axis=-1, dtype=jnp.uint32)
+
+    def _shift_bits(self, words, offset, n):
+        """
+        Packed bits (see _pack_bits) of a field at x + offset along the last axis (offset = -1, 0 or 1), periodic over its n cells: a shift of
+        every word with the carry from the next word, the bit that wraps around the axis placed at its end.
+        """
+        if offset == 0:
+            return words
+        tail = (n - 1) % 32
+        if offset == 1:
+            # bit b of the result is bit b + 1 of the cell row: from the word itself, or bit 0 of the next word; the last cell takes the first
+            carry = jnp.concatenate((words[..., 1:] << 31, jnp.zeros_like(words[..., :1])), axis=-1)
+            out = (words >> 1) | carry
+            wrap = (words[..., :1] & 1) << tail
+            return out.at[..., -1:].set(out[..., -1:] | wrap)
+        # bit b of the result is bit b - 1: from the word itself, or bit 31 of the previous word; the first cell takes the last
+        carry = jnp.concatenate((jnp.zeros_like(words[..., :1]), words[..., :-1] >> 31), axis=-1)
+        out = (words << 1) | carry
+        wrap = (words[..., -1:] >> tail) & 1
+        return out.at[..., :1].set(out[..., :1] | wrap)
+
+    def _band_bits(self, flags):
+        """
+        Band of a local shard as packed bits (see _pack_bits), shape (..., words, 2): the interface cells, and their non-solid neighbors along
+        the lattice directions that are not interface cells. The neighbors are the union of the shifted interface bits (periodic in y/z and
+        across devices in x), 32 cells per operation.
+        """
+        n = flags.shape[-1]
+        interface, solid = self._pack_bits(flags == INTERFACE), self._pack_bits(flags == SOLID)
+        halos = self._x_halos(interface) if self.n_devices > 1 else None
+        near = jnp.zeros_like(interface)
+        for direction in self._lattice_directions:
+            if any(direction):
+                view = self._view(interface, halos, tuple(direction[:-1]) + (0,))
+                near = near | self._shift_bits(view, direction[-1], n)
+        # Padding bits of the last word are kept zero
+        valid = jnp.asarray(self._pack_bits(np.ones((1,) * (flags.ndim - 1) + (n,), dtype=bool)))
+        return jnp.stack((interface, near & ~interface & ~solid & valid), axis=-1)
+
+    def _band_m(self, P_l, P_g, new_l, new_g, halos, mass, flags, eps, *rest, capacity):
         """
         Band part of a time step of a local shard (see _band_branch), writing the recomputed band rows over the dense result in place.
 
@@ -838,10 +922,12 @@ class VoF(LBMBase):
 
         new_l, new_g (tuple of jax.numpy.ndarray): Dense result of _dense_m (donated, updated in place).
 
+        halos (tuple of jax.numpy.ndarray): x-halo slabs of P_l and P_g from _dense_m (left and right of each lattice).
+
         mass, flags, eps (jax.numpy.ndarray): Liquid mass, cell types and volume fraction, shape (..., 1).
 
         rest: The droplet labels (..., 1) with zero_net_capillary_force, then geometry (tuple of the normal components from interface_geometry,
-            each of shape (..., 1)), band (band mask from _dense_m, shape (..., 1)) and flux (evaporation flux of this step, scalar).
+            each of shape (..., 1)), band (packed band bits from _dense_m, see _band_bits) and flux (evaporation flux of this step, scalar).
 
         capacity (tuple of int): Static numbers of interface and neighbor rows, at least the numbers of every shard.
 
@@ -852,10 +938,17 @@ class VoF(LBMBase):
         label, shift, (geometry, band, flux) = (rest[0], rest[1], rest[2:]) if self.zero_net_capillary_force else (None, None, rest)
         dtype = self.precision_policy.compute_dtype
         lattices = []
-        for planes, new in ((P_l, new_l), (P_g, new_g)):
+        for phase, (planes, new) in enumerate(((P_l, new_l), (P_g, new_g))):
             planes = [p.astype(dtype) for p in planes]
-            left, right = self._halo_slabs(planes)
-            lattices.append({"planes": planes, "left": left, "right": right, "new": list(new)})
+            # The halo slabs the dense part exchanged, back in the per-direction lists of _halo_slabs
+            sides = []
+            for sign, stacked in ((1, halos[2 * phase]), (-1, halos[2 * phase + 1])):
+                index = [i for i, d in enumerate(self._lattice_directions) if d[0] == sign]
+                side = [None] * self.q
+                for k, i in enumerate(index):
+                    side[i] = stacked[k]
+                sides.append(side)
+            lattices.append({"planes": planes, "left": sides[0], "right": sides[1], "new": list(new)})
         out = self._band_branch(capacity, lattices, mass, flags, eps, geometry, flux, band, label, shift)
         return (tuple(out[0]), tuple(out[1])) + tuple(out[2:])
 
@@ -912,8 +1005,7 @@ class VoF(LBMBase):
         n_int, n_nbr = capacity
         total = n_int + n_nbr
 
-        index, row_map = self._compact_band(band.reshape(-1), n_int, n_nbr)
-        row_map = row_map.reshape(spatial)
+        index, row_of = self._compact_band(band, spatial, n_int, n_nbr)
         valid_row = index < size
         coords = jnp.unravel_index(jnp.minimum(index, size - 1), spatial)
         drop = tuple(jnp.where(valid_row, axis, 1 << 30) for axis in coords)
@@ -935,36 +1027,47 @@ class VoF(LBMBase):
                 return value
             below, above, rest = outside
             zero = jnp.zeros_like(rest[0])
-            return jnp.where(below, halos[0][(zero,) + rest][:, 0], jnp.where(above, halos[1][(zero,) + rest][:, 0], value))
-
-        def x_halos(field):
-            return self._x_halos(field) if multi else None
+            # A halo is None on the side a population plane never streams from (see _halo_slabs)
+            if halos[1] is not None:
+                value = jnp.where(above, halos[1][(zero,) + rest][:, 0], value)
+            if halos[0] is not None:
+                value = jnp.where(below, halos[0][(zero,) + rest][:, 0], value)
+            return value
 
         upstream = [source(tuple(-c for c in d), coords) for d in directions]
         upstream_int = [source(tuple(-c for c in d), coords_int) for d in directions]
         downstream_int = [source(d, coords_int) for d in directions]
 
-        source_rows = [jnp.where(valid_row, row_map[upstream[i][0]], total) for i in range(q)]
+        source_rows = [jnp.where(valid_row, row_of(upstream[i][0]), total) for i in range(q)]
         if multi:
             for i in range(q):
                 below, above, _ = upstream[i][1]
                 source_rows[i] = jnp.where(below | above, total, source_rows[i])
 
-        def from_band_neighbors(values):
-            # Values of per-row arrays (total,) at the upstream neighbor of every row (0 outside the band)
-            extended = jnp.concatenate((values, jnp.zeros((1,), values.dtype)))
-            out = [extended[source_rows[i]] for i in range(q)]
+        if multi:
+            # Rows of the cells of the first and last planes of the shard (total outside the band)
+            plane = tuple(jnp.arange(n, dtype=jnp.int32) for n in spatial[1:])
+            plane = tuple(c.reshape(-1) for c in jnp.meshgrid(*plane, indexing="ij"))
+            edge_rows = (row_of((jnp.zeros_like(plane[0]),) + plane), row_of((jnp.full_like(plane[0], nx_local - 1),) + plane))
+
+        def from_band_neighbors(*values):
+            # Values of per-row arrays (total,) at the upstream neighbor of every row (0 outside the band): for one array the q neighbor
+            # values, for several a list of them per array, exchanged across devices together.
+            # Materialized: fused into the q gathers, the values (and everything they are computed from) would be recomputed per neighbor
+            stacked = jnp.stack(values)
+            extended = jax.lax.optimization_barrier(jnp.concatenate((stacked, jnp.zeros((len(values), 1), stacked.dtype)), axis=1))
+            out = [extended[:, source_rows[i]] for i in range(q)]
             if multi:
-                # Neighbors across the x boundary of the shard: one-plane slabs of the band values exchanged with the next devices
-                plane = spatial[1:]
-                rest = tuple(coords[axis] for axis in range(1, dim))
-                first = jnp.zeros(plane, values.dtype).at[rest].add(jnp.where(valid_row & (coords[0] == 0), values, 0))
-                last = jnp.zeros(plane, values.dtype).at[rest].add(jnp.where(valid_row & (coords[0] == nx_local - 1), values, 0))
-                from_left, from_right = self.send_right(last[None], "x")[0], self.send_left(first[None], "x")[0]
+                # Neighbors across the x boundary of the shard: one-plane slabs of the band values exchanged with the next devices, gathered
+                # through the rows of the cells of the first and last planes (a scatter of every row would cost the band size in atomics)
+                first, last = (extended[:, rows_].reshape((len(values),) + spatial[1:]) for rows_ in edge_rows)
+                from_left, from_right = self._exchange_x(last, first)
                 for i in range(q):
                     below, above, rest_i = upstream[i][1]
-                    out[i] = jnp.where(below, from_left[rest_i], jnp.where(above, from_right[rest_i], out[i]))
-            return out
+                    at = (slice(None),) + rest_i
+                    out[i] = jnp.where(below, from_left[at], jnp.where(above, from_right[at], out[i]))
+            per_value = [[o[k] for o in out] for k in range(len(values))]
+            return per_value[0] if len(values) == 1 else per_value
 
         def rows(field):
             return field.reshape(size, -1).at[index].get(mode="fill", fill_value=0)[:, 0]
@@ -978,7 +1081,17 @@ class VoF(LBMBase):
 
         # Scalars of all rows; the type of the cell each population streamed from (x - c_i)
         m, e, cell = rows(mass), rows(eps), rows(flags)
-        flag_halos = x_halos(flags.astype(dtype))
+        # x-halos of the cell types, volume fraction and normals, exchanged together (one exchange per dtype)
+        halo_fields = [flags.astype(dtype), eps, *geometry]
+        halos = [None] * len(halo_fields)
+        if multi:
+            for kind in {f.dtype for f in halo_fields}:
+                members = [k for k, f in enumerate(halo_fields) if f.dtype == kind]
+                stacked = jnp.stack([halo_fields[k] for k in members])
+                left_all, right_all = self._exchange_x(stacked[:, -1:], stacked[:, :1])
+                for j, k in enumerate(members):
+                    halos[k] = (left_all[j], right_all[j])
+        flag_halos, eps_halos, normal_halos = halos[0], halos[1], halos[2:]
         source_flags = [field_at(flags.astype(dtype), upstream[i], flag_halos) for i in range(q)]
         from_interface = {i: source_flags[i] == INTERFACE for i in neighbors_i}
 
@@ -990,20 +1103,20 @@ class VoF(LBMBase):
 
         def streamed(lattice):
             return [
-                field_at(plane[..., None], upstream_int[i], (lattice["left"][i][..., None], lattice["right"][i][..., None]))
+                field_at(
+                    plane[..., None], upstream_int[i], tuple(None if h is None else h[..., None] for h in (lattice["left"][i], lattice["right"][i]))
+                )
                 for i, plane in enumerate(lattice["planes"])
             ]
 
         fp_l, fp_g, fs_l, fs_g = own(liquid["planes"]), own(gas["planes"]), streamed(liquid), streamed(gas)
         m_i, e_i, cell_i = m[:n_int], e[:n_int], cell[:n_int]
         flags_i = [f[:n_int] for f in source_flags]
-        eps_halos = x_halos(eps)
         source_eps = [field_at(eps, upstream_int[i], eps_halos) for i in range(q)]
         interface = cell_i == INTERFACE
         from_gas = {i: flags_i[i] == GAS for i in neighbors_i}
         from_interface_i = {i: flags_i[i] == INTERFACE for i in neighbors_i}
         from_liquid = {i: flags_i[i] == LIQUID for i in neighbors_i}
-        normal_halos = [x_halos(g) for g in geometry]
         normal = [g.reshape(size).at[index[:n_int]].get(mode="fill", fill_value=0) for g in geometry]
         curvature = 0.0
         for i in neighbors_i:
@@ -1116,7 +1229,12 @@ class VoF(LBMBase):
         fill_i = interface & ((eps_new > 1.0 + self.alpha) | ~has_gas)
         empty_i = interface & ~fill_i & ((eps_new < -self.alpha) | ~has_liquid)
         # Gas neighbors of filled cells become interface cells, so a cell next to a filled one must not empty in the same step
-        near_fill = reduce(jnp.logical_or, (from_band_neighbors(pad_rows(fill_i.astype(dtype)))[i] > 0.0 for i in neighbors_i))
+        # The densities and velocities of both lattices for the new interface cells (below) are gathered (and exchanged across devices)
+        # together with the filled cells
+        rho_li, u_li = self._macroscopic_planes(fs_l)
+        rho_gi, u_gi = self._macroscopic_planes(fs_g)
+        filled, *gathered = from_band_neighbors(pad_rows(fill_i.astype(dtype)), *(pad_rows(v) for v in (rho_li, rho_gi, *u_li, *u_gi)))
+        near_fill = reduce(jnp.logical_or, (filled[i] > 0.0 for i in neighbors_i))
         empty = pad_rows(empty_i, False) & ~near_fill
         near_empty = reduce(jnp.logical_or, (from_band_neighbors(empty.astype(dtype))[i] > 0.0 for i in neighbors_i))
         fill = pad_rows(fill_i, False)
@@ -1149,19 +1267,17 @@ class VoF(LBMBase):
         m = jnp.where(receiver, m + sum(received[i] for i in neighbors_i), m)
 
         # New interface cells (neighbor rows) take the equilibrium of the mean density and velocity of the neighbors that were interface cells
-        rho_li, u_li = self._macroscopic_planes(fs_l)
-        rho_gi, u_gi = self._macroscopic_planes(fs_g)
         sources_count = sum(from_interface[i].astype(dtype) for i in neighbors_i)[n_int:]
         inv_sources = 1.0 / jnp.maximum(sources_count, 1.0)
         has_sources = sources_count > 0.0
 
-        def neighbor_mean(values, default):
-            gathered = from_band_neighbors(pad_rows(values))
+        def neighbor_mean(gathered, default):
             total_ = sum(jnp.where(from_interface[i], gathered[i], 0.0) for i in neighbors_i)[n_int:]
             return jnp.where(has_sources, total_ * inv_sources, default)
 
-        rho_mean_l, rho_mean_g = neighbor_mean(rho_li, 1.0), neighbor_mean(rho_gi, 1.0)
-        u_mean_l, u_mean_g = [neighbor_mean(v, 0.0) for v in u_li], [neighbor_mean(v, 0.0) for v in u_gi]
+        rho_mean_l, rho_mean_g = neighbor_mean(gathered[0], 1.0), neighbor_mean(gathered[1], 1.0)
+        u_mean_l = [neighbor_mean(g, 0.0) for g in gathered[2 : 2 + dim]]
+        u_mean_g = [neighbor_mean(g, 0.0) for g in gathered[2 + dim :]]
         new_nbr_l, new_nbr_g = new_from_gas[n_int:], new_from_liquid[n_int:]
         init_l = self._collide_planes(self._equilibrium_planes(rho_mean_l, u_mean_l), 0)
         init_g = self._collide_planes(self._equilibrium_planes(rho_mean_g, u_mean_g), 1)
@@ -1329,30 +1445,65 @@ class VoF(LBMBase):
         lam = jnp.linalg.solve(normal_matrix + ridge[:, None, None] * jnp.eye(dim, dtype=dtype), (At @ b[..., None]))[..., 0]
         return curvature - jnp.sum(lam[segment] * n, axis=-1)
 
-    def _compact_band(self, band, n_int, n_nbr, tile=1024):
+    @staticmethod
+    def _select_bit(word, k):
+        """Position of the k-th (from 0) set bit of uint32 words, by halving the window five times."""
+        position = jnp.zeros_like(word)
+        k = k.astype(jnp.uint32)
+        for width in (16, 8, 4, 2, 1):
+            low = jax.lax.population_count((word >> position) & jnp.uint32((1 << width) - 1))
+            up = k >= low
+            position = jnp.where(up, position + width, position)
+            k = jnp.where(up, k - low, k)
+        return position.astype(jnp.int32)
+
+    def _compact_band(self, band, spatial, n_int, n_nbr, tile=1024):
         """
-        Compaction of the band (flat, 1: interface rows, 2: neighbor rows): the cell index of every row, interface rows first and padded to
-        n_int, then neighbor rows padded to n_nbr (padding rows hold band.size), and the row of every cell (n_int + n_nbr outside the band).
-        Both running counts come from one scan within tiles plus a scan over the tile totals.
+        Compaction of the band (packed bits from _band_bits, shape (..., words, 2): interface rows, then neighbor rows): the flat cell index of
+        every row, interface rows first and padded to n_int, then neighbor rows padded to n_nbr (padding rows hold the shard size), and a
+        function giving the row of cells given by local coordinates (n_int + n_nbr outside the band, or beyond the capacities).
+
+        The running counts are a scan over the words (32 times smaller than the shard, cache resident) instead of the cells: the row of a cell
+        is the count before its word plus the set bits below it in the word, and the cell of a row is a binary search for its word followed by
+        the selection of the bit.
         """
-        size = band.size
-        tiles = -(-size // tile)
-        kinds = jnp.stack(((band == 1).astype(jnp.int32), (band == 2).astype(jnp.int32)))
-        flat = jnp.pad(kinds, ((0, 0), (0, tiles * tile - size))).reshape(2, tiles, tile)
-        within = jax.lax.associative_scan(jnp.add, flat, axis=2)
+        size = int(np.prod(spatial))
+        n = spatial[-1]
+        per_line = band.shape[-2]
+        bits = band.reshape(-1, 2).T
+        n_words = bits.shape[1]
+        counts = jax.lax.population_count(bits).astype(jnp.int32)
+        tiles = -(-n_words // tile)
+        within = jax.lax.associative_scan(jnp.add, jnp.pad(counts, ((0, 0), (0, tiles * tile - n_words))).reshape(2, tiles, tile), axis=2)
         totals = within[:, :, -1]
-        # Materialized: fused into its consumers, XLA recomputes the scan levels for every one of them
-        inclusive = jax.lax.optimization_barrier((within + (jnp.cumsum(totals, axis=1) - totals)[:, :, None]).reshape(2, -1)[:, :size])
-        position = inclusive - kinds
+        inclusive = (within + (jnp.cumsum(totals, axis=1) - totals)[:, :, None]).reshape(2, -1)[:, :n_words]
+        # Materialized: fused into the binary searches and lookups, the running counts (with the scan over the tile totals) would be
+        # recomputed at every probe
+        bits, inclusive, before = jax.lax.optimization_barrier((bits, inclusive, inclusive - counts))
         total = n_int + n_nbr
-        rows = jnp.where(band == 1, position[0], jnp.where(band == 2, n_int + position[1], total))
-        rows = jnp.where((band == 1) & (position[0] >= n_int) | (band == 2) & (position[1] >= n_nbr), total, rows)
-        # Cell of every row by binary search in the running counts (a scatter would visit every cell of the shard)
-        index = jnp.concatenate((
-            jnp.searchsorted(inclusive[0], jnp.arange(1, n_int + 1, dtype=jnp.int32), side="left", method="scan_unrolled"),
-            jnp.searchsorted(inclusive[1], jnp.arange(1, n_nbr + 1, dtype=jnp.int32), side="left", method="scan_unrolled"),
-        )).astype(jnp.int32)
-        return index, rows
+
+        def cells(kind, capacity):
+            # Cell of every row of one kind: the word holding the row-th set bit, then the bit within the word
+            row = jnp.arange(capacity, dtype=jnp.int32)
+            word = jnp.minimum(jnp.searchsorted(inclusive[kind], row + 1, side="left", method="scan_unrolled").astype(jnp.int32), n_words - 1)
+            last = (word % per_line) * 32 + self._select_bit(bits[kind][word], row - before[kind][word])
+            return jnp.where(row < inclusive[kind][-1], (word // per_line) * n + last, size)
+
+        index = jnp.concatenate((cells(0, n_int), cells(1, n_nbr)))
+
+        def row_of(at):
+            line = at[0]
+            for axis in range(1, len(spatial) - 1):
+                line = line * spatial[axis] + at[axis]
+            word, bit = line * per_line + (at[-1] >> 5), (at[-1] & 31).astype(jnp.uint32)
+            below = (jnp.uint32(1) << bit) - jnp.uint32(1)
+            rank = [before[kind][word] + jax.lax.population_count(bits[kind][word] & below).astype(jnp.int32) for kind in (0, 1)]
+            member = [((bits[kind][word] >> bit) & 1) > 0 for kind in (0, 1)]
+            return jnp.where(member[0] & (rank[0] < n_int), rank[0], jnp.where(member[1] & (rank[1] < n_nbr), n_int + rank[1], total)).astype(
+                jnp.int32
+            )
+
+        return index, row_of
 
     @staticmethod
     def _compact(mask, capacity, tile=1024):
@@ -1533,6 +1684,7 @@ class VoF(LBMBase):
         return out
 
     @partial(jit, static_argnums=(0,))
+    @partial(jit, static_argnums=(0,))
     def _dense_stage(self, f_tree, state, timestep):
         """Interface geometry and the dense part of a time step (_dense_m), returning what the band part needs."""
         dtype = self.precision_policy.compute_dtype
@@ -1548,22 +1700,32 @@ class VoF(LBMBase):
             self.boundary_cot,
             self.boundary_fluid_dirs,
         )
-        new_l, new_g, band, count = self.dense_kernel(tuple(f_tree[0]), tuple(f_tree[1]), state["flags"], self.bounceback_walls, self._open_bc_data)
+        new_l, new_g, band, count, halos = self.dense_kernel(
+            tuple(f_tree[0]), tuple(f_tree[1]), state["flags"], self.bounceback_walls, self._open_bc_data
+        )
         flux = jnp.where(timestep >= self._evaporation_start, self._evaporation_flux, 0.0).astype(dtype)
-        return new_l, new_g, geometry, band, count, flux
+        return new_l, new_g, halos, geometry, band, count, flux
 
-    @partial(jit, static_argnums=(0, 4))
     def _speculative_step(self, f_tree, state, timestep, capacity):
         """
-        One time step with static band capacities (interface rows, neighbor rows) as a single program, returning the new populations and
+        One time step with static band capacities (interface rows, neighbor rows): the dense program (compiled once), then the band
+        program of these capacities (compiled per capacity, so a new capacity recompiles only the band), returning the new populations and
         state and the band size; the result is exact only if the band size fits the capacities (see step).
         """
-        new_l, new_g, geometry, band, count, flux = self._dense_stage(f_tree, state, timestep)
+        new_l, new_g, halos, geometry, band, count, flux = self._dense_stage(f_tree, state, timestep)
         fields = (state["mass"], state["flags"], state["eps"])
         if self.zero_net_capillary_force:
             fields = fields + (state["label"], state["capillary_shift"])
-        out = self._band_kernel(capacity)(tuple(f_tree[0]), tuple(f_tree[1]), new_l, new_g, *fields, geometry, band, flux)
+        arguments = (tuple(f_tree[0]), tuple(f_tree[1]), new_l, new_g, halos, *fields, geometry, band, flux)
+        self._band_arguments = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding), arguments)
+        compiled = self._band_compiled.get(capacity)
+        if compiled is not None:
+            out = compiled.result()(*arguments)  # waits only if its compilation is still running
+        else:
+            out = self._band_kernel(capacity)(*arguments)
         new_l, new_g, mass, flags, eps = out[:5]
+        # The band size is read on the host by _verified: its copy starts as soon as the dense part has produced it
+        count.copy_to_host_async()
         new_state = {"mass": mass, "flags": flags, "eps": eps, "band_count": count}
         if self.zero_net_capillary_force:
             new_state["label"], new_state["capillary_shift"] = out[5], out[6]
@@ -1571,19 +1733,34 @@ class VoF(LBMBase):
 
     def _capacity_for_counts(self, counts, headroom=1.0):
         """Static band capacities for the given numbers of interface and neighbor cells (times headroom)."""
-        return tuple(self._band_capacity_for(int(headroom * int(n))) for n in counts)
+        return tuple(self._band_capacity_for(int(headroom * int(n))) for n in np.asarray(counts))
 
     def _verified(self, f_tree, state, timestep, capacity, result):
         """
         Check a speculative step: if its band outgrew the capacities, recompute it with capacities that fit. Returns the exact result and
         the capacities to queue the next step with (25 % headroom, shrunk when the band becomes much smaller).
         """
-        count = tuple(int(n) for n in result[1]["band_count"])
+        # Read as one host copy (started when the step was queued): indexing the device array would queue small programs behind the step
+        # queued since, and wait for it, so that the host would queue the next step only once the device is idle
+        count = tuple(int(n) for n in np.asarray(result[1]["band_count"]))
         if any(n > c for n, c in zip(count, capacity, strict=True)):
             capacity = self._capacity_for_counts(count)
             result = self._speculative_step(f_tree, state, timestep, capacity)
-        capacity = tuple(self._band_capacity_for(int(1.25 * n)) if n > 0.8 * c or n < 0.3 * c else c for n, c in zip(count, capacity, strict=True))
+        capacity = tuple(self._band_capacity_for(int(1.25 * n)) if n > 0.8 * c or n < 0.2 * c else c for n, c in zip(count, capacity, strict=True))
+        self._prepare_capacity(count, capacity)
         return result, capacity
+
+    def _prepare_capacity(self, count, capacity):
+        """
+        Compile in the background the band kernel of the capacities the band grows into next (a capacity doubles when its count passes 80 %
+        of it; the compilation starts at 50 %), so that the step never waits for a compilation as the band grows.
+        """
+        upcoming = tuple(self._band_capacity_for(2 * c) if n > 0.5 * c else c for n, c in zip(count, capacity, strict=True))
+        arguments = getattr(self, "_band_arguments", None)
+        if upcoming == capacity or arguments is None or upcoming in self._band_compiled or upcoming in self._band_kernels:
+            return
+        kernel = self._band_kernel(upcoming)
+        self._band_compiled[upcoming] = self._compile_pool.submit(lambda: kernel.lower(*arguments).compile())
 
     def step(self, f_tree, state, timestep):
         """
