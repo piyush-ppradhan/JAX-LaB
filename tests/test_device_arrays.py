@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from jax_lab.core.base import _EMBEDDED_ARRAY_MAX_BYTES
 from jax_lab.core.boundary_conditions import BounceBack
 from jax_lab.core.lattice import LatticeD3Q19
 from jax_lab.core.models import BGKSim
@@ -113,8 +114,8 @@ def test_step_takes_split_arrays_as_arguments():
     sim = _multiphase(True)
     arrays = sim._device_array_leaves()
     if jax.device_count() == 1:
-        # One device: nothing is split, the arrays stay embedded (see _is_x_sharded)
-        assert arrays == {}
+        # One device: nothing is split, only large arrays are passed (see _is_x_sharded)
+        assert all(array.nbytes >= _EMBEDDED_ARRAY_MAX_BYTES for leaves in arrays.values() for array in leaves)
         return
     for name in ("bounceback_mask", "solid_mask_streamed", "average_density_denominator", "dense_improved_wetting_data", "streaming_bc_data"):
         assert name in arrays, name

@@ -126,8 +126,6 @@ def _reference_correction(sim, f, g_previous, g):
             clear = np.all([~solid[along(t)[:, 0], along(t)[:, 1]] for t in (1.25, 1.5, 1.75, 2.0)], axis=0)
             far = np.where(clear[:, None], along(2.0), nodes)  # the far node only along a clear path
             score = rho[nodes[:, 0], nodes[:, 1]] + rho[far[:, 0], far[:, 1]]
-            if np.ptp(rho[nodes[:, 0], nodes[:, 1]]) <= sim._GEOMETRIC_WETTING_ACTIVITY * np.ptp(rho[~solid]):
-                continue  # uniform phase: plain bounce-back
             s = nodes[np.argmax(score) if th <= np.pi / 2 else np.argmin(score)]
             for i in range(sim.q):
                 x = np.mod(b + c[i], N)
@@ -147,7 +145,8 @@ def test_correction_matches_reference(periodic_band):
     assert len(expected) > 0
     error = max(abs(g[x, y, i] - value) for (x, y, i), value in expected.items())
     assert error < 1e-5
-    # Everywhere else on the walls: plain bounce-back (the populations the fluid sent, reflected)
+    # Everywhere else on the walls (wall nodes without a fluid sample): plain bounce-back (the populations the fluid sent,
+    # reflected)
     c = np.asarray(sim.lattice.c).T
     opposite = np.asarray(sim.lattice.opp_indices)
     for y, sign in ((WALL - 1, 1), (N - WALL, -1)):
@@ -155,6 +154,8 @@ def test_correction_matches_reference(periodic_band):
             if c[i, 1] != sign:
                 continue
             plain = [x for x in range(N) if (x, y, i) not in expected]
+            if not plain:
+                continue
             bounced = g_periodic[(np.array(plain) + c[i, 0]) % N, y + sign, opposite[i]]
             np.testing.assert_allclose(g[plain, y, i], bounced, atol=1e-6)
 
@@ -181,33 +182,6 @@ def test_correction_restores_the_populations_of_a_planar_contact_line(periodic_b
     bounceback, corrected = errors["bounceback"], errors["corrected"]
     assert bounceback > 5e-3
     assert corrected < bounceback / 5
-
-
-def test_correction_uses_the_samples_geometric_wetting_chose(periodic_band):
-    """The correction takes the characteristic samples geometric wetting chose (mapped from its shard-local rows); choosing
-    them itself must give the same populations."""
-    f_periodic, _ = periodic_band
-
-    def run(own_choice):
-        sim = _simulation(walls=True)
-        if own_choice:
-            # Hide the wetting's choices from the step: the correction falls back to choosing the samples itself
-            original = type(sim).apply_contact_angle
-
-            def apply_contact_angle(self, rho_tree):
-                export, self._wetting_choice_export = self._wetting_choice_export, None
-                try:
-                    return original(self, rho_tree)
-                finally:
-                    self._wetting_choice_export = export
-
-            sim.apply_contact_angle = apply_contact_angle.__get__(sim)
-        state = sim.state_from_populations([f_periodic])
-        for timestep in range(4):
-            state = sim.step(state, timestep)[0]
-        return np.stack([np.asarray(f) for f in state[0].fields], axis=-1)
-
-    np.testing.assert_allclose(run(own_choice=False), run(own_choice=True), atol=1e-6)
 
 
 def test_step_keeps_the_compute_precision_in_64_bit_mode():

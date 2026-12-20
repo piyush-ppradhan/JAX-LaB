@@ -4,8 +4,10 @@ import copy
 import functools
 import inspect
 import logging
+import os
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
 from typing import NamedTuple
@@ -40,16 +42,41 @@ from .utils import AsyncOutputWriter, colored, downsample_field
 logger = logging.getLogger(__name__)
 
 
+# Concrete device arrays from this size on are passed to the time step as arguments on one device as well (see
+# _is_x_sharded): embedded, every byte goes through the program text (host memory and compile time grow with it, minutes
+# and tens of GB for the geometric-wetting data of a 256^3 porous domain) and the device holds the array twice
+_EMBEDDED_ARRAY_MAX_BYTES = 1 << 20
+
+
+def _by_row_blocks(function, n, *arrays, block=32768):
+    """
+    function(*arrays) for row-wise independent host preprocessing, evaluated on blocks of rows by a thread pool (NumPy
+    releases the GIL in its array operations) and concatenated along the rows: the same result as one call. The arrays are
+    sliced along their first axis; function returns an array or a tuple of arrays with n rows.
+    """
+    if n <= block:
+        return function(*arrays)
+    starts = range(0, n, block)
+    with ThreadPoolExecutor(max_workers=min(len(starts), os.cpu_count() or 1)) as pool:
+        parts = list(pool.map(lambda start: function(*(array[start : start + block] for array in arrays)), starts))
+    if isinstance(parts[0], tuple):
+        return tuple(np.concatenate(columns) for columns in zip(*parts, strict=True))
+    return np.concatenate(parts)
+
+
 def _is_x_sharded(value):
     """
-    Whether value is a concrete device array split along the x mesh axis over more than one device (a per-node field or
-    per-shard data). On one device an embedded constant costs nothing at run time (and XLA can fold it), so such arrays
-    stay embedded there.
+    Whether value is a concrete device array the time step takes as an argument: one split along the x mesh axis over more
+    than one device (a per-node field or per-shard data), or on one device one of at least _EMBEDDED_ARRAY_MAX_BYTES.
+    Smaller arrays on one device stay embedded (an embedded constant costs nothing at run time, and XLA can fold it).
     """
     if not isinstance(value, jax.Array) or isinstance(value, jax.core.Tracer):
         return False
     sharding = getattr(value, "sharding", None)
-    if not isinstance(sharding, NamedSharding) or not sharding.spec or sharding.mesh.shape.get("x", 1) < 2:
+    single_device = len(value.devices()) == 1 or (isinstance(sharding, NamedSharding) and sharding.mesh.shape.get("x", 1) < 2)
+    if single_device:
+        return value.nbytes >= _EMBEDDED_ARRAY_MAX_BYTES
+    if not isinstance(sharding, NamedSharding) or not sharding.spec:
         return False
     first = sharding.spec[0]
     return first == "x" or (isinstance(first, tuple) and "x" in first)
@@ -1732,14 +1759,14 @@ class LBMBase(object):
         stages, general, constants = self._node_local_stages(node_local_bcs) if node_local_bcs else ([], [np.zeros(0, np.int64)] * n, None)
         if not (generic or bounceback or moving or stages or constants is not None):
             return None
-        rows = [list(g) for g in general]
+        rows = [[np.asarray(g, dtype=np.int64).reshape(-1)] for g in general]
         node_sets = [getattr(bc, name) for bc in generic for name in index_names if getattr(bc, name, None) is not None]
         node_sets += [bc.indices for bc in bounceback]
         for indices in node_sets:
             device, lin = self._node_lin(indices)
             for d in range(n):
-                rows[d].extend(lin[device == d].tolist())
-        rows = [np.unique(np.asarray(r, dtype=np.int64)) for r in rows]
+                rows[d].append(lin[device == d].astype(np.int64))
+        rows = [np.unique(np.concatenate(r)) for r in rows]
         index_arrays, m = self._row_index_arrays(rows)
 
         def positions_on(d, indices):
@@ -1768,7 +1795,11 @@ class LBMBase(object):
             written = self._written_slots(generic, rows, general, positions_on, m)
             if written is not None:
                 index_arrays = self._restrict_slot_writes(index_arrays, written, m)
-        arrays = {"rows": {key: self._distribute_local(value, jnp.int32) for key, value in index_arrays.items()}}
+        arrays = {
+            "rows": {
+                key: jax.tree_util.tree_map(lambda array: self._distribute_local(array, jnp.int32), value) for key, value in index_arrays.items()
+            }
+        }
         if positions:
             arrays["positions"] = {key: self._distribute_local(value, jnp.int32) for key, value in positions.items()}
         if stages:
@@ -1944,15 +1975,22 @@ class LBMBase(object):
             ).T
             in_plane = np.ravel_multi_index(tuple(np.moveaxis(y[..., 1:], -1, 0)), shape[1:]) if len(lin) else np.zeros((0, q), np.int64)
             for side, (src, dst, _, directions) in halo.items():
-                s, t = [], []
+                s, t = [np.zeros(0, np.int64)], [np.zeros(0, np.int64)]
                 for k, i in enumerate(directions):
                     nodes = np.flatnonzero(place[:, i] == side)
-                    s.extend((k * plane + in_plane[nodes, i]).tolist())
-                    t.extend((i * m + nodes).tolist())
+                    s.append(k * plane + in_plane[nodes, i])
+                    t.append(i * m + nodes)
                     slot_halo[side][d, i, nodes] = k * plane + in_plane[nodes, i]
-                src.append(s)
-                dst.append(t)
-        arrays = {"own": own, "slot": slot, "slot_lo": slot_halo[-1], "slot_hi": slot_halo[1]}
+                src.append(np.concatenate(s))
+                dst.append(np.concatenate(t))
+        # The halo slots per direction, separate arrays (n, m): the gathers use them per direction, and slices of one array
+        # passed to the step would each be a copy kernel per step
+        arrays = {
+            "own": own,
+            "slot": slot,
+            "slot_lo": tuple(np.ascontiguousarray(slot_halo[-1][:, i]) for i in range(q)),
+            "slot_hi": tuple(np.ascontiguousarray(slot_halo[1][:, i]) for i in range(q)),
+        }
         for side, name in ((-1, "lo"), (1, "hi")):
             src, dst, size, _ = halo[side]
             width = max(1, max(len(s) for s in src))
@@ -1976,7 +2014,7 @@ class LBMBase(object):
         lo, hi = state.lo.reshape(-1), state.hi.reshape(-1)
         columns = []
         for i, f in enumerate(state.fields):
-            slot_lo, slot_hi = rows["slot_lo"][0][i], rows["slot_hi"][0][i]
+            slot_lo, slot_hi = rows["slot_lo"][i][0], rows["slot_hi"][i][0]
             # Gathers and selects only, which XLA fuses into one kernel (a scatter of the halo values would be one more)
             value = jnp.where(
                 slot_lo < lo.size,
@@ -2043,12 +2081,12 @@ class LBMBase(object):
         index_names = ("indices", "indices_nbr", "indices_next_nbr")
         node_sets = [getattr(bc, name) for bc in BCs for name in index_names if getattr(bc, name, None) is not None]
         node_sets += [bc.indices for bc in bounceback]
-        rows = [[] for _ in range(self.n_devices)]
+        rows = [[np.zeros(0, np.int64)] for _ in range(self.n_devices)]
         for indices in node_sets:
             device, lin = self._node_lin(indices)
             for d in range(self.n_devices):
-                rows[d].extend(lin[device == d].tolist())
-        rows = [np.unique(np.asarray(r, dtype=np.int64)) for r in rows]
+                rows[d].append(lin[device == d].astype(np.int64))
+        rows = [np.unique(np.concatenate(r)) for r in rows]
         index_arrays, m = self._row_index_arrays(rows)
 
         def remap(indices):
@@ -2063,7 +2101,7 @@ class LBMBase(object):
                     setattr(clone, name, remap(getattr(bc, name)))
             clones.append(clone)
         bounceback_positions = np.concatenate([remap(bc.indices)[0] for bc in bounceback]) if bounceback else None
-        arrays = {key: self._distribute_local(value, jnp.int32) for key, value in index_arrays.items()}
+        arrays = {key: jax.tree_util.tree_map(lambda array: self._distribute_local(array, jnp.int32), value) for key, value in index_arrays.items()}
         return arrays, (implementation_step, (tuple(clones), bounceback_positions), m)
 
     def _global_bc_pass(self, data, target, source):

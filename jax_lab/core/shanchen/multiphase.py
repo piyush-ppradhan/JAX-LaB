@@ -4,10 +4,12 @@ Definition of Multiphase class for simulating a multiphase flow.
 
 import logging
 import operator
+import os
 import time
 import warnings
 
 # System libraries
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
 import jax
@@ -30,6 +32,7 @@ from ..base import (
     device_array_jit,
     method_jit,
     quiet_steps,
+    _by_row_blocks,
     _lattice_dot,
     _lattice_sum,
     component_mode,
@@ -126,8 +129,6 @@ class Multiphase(LBMBase):
     # List the step sets while tracing the collision when the geometric-wetting bounce-back correction is active: the fused
     # collisions append the density and physical momentum (see _export_force_corrected_fields)
     _wall_correction_export = None
-    # Same, for the characteristic samples apply_contact_angle chooses (geometric wetting)
-    _wetting_choice_export = None
 
     def __init__(self, **kwargs):
         self.n_components = kwargs.get("n_components")
@@ -250,7 +251,6 @@ class Multiphase(LBMBase):
         self.geometric_wetting_data, self.geometric_fluid_mask = None, None
         if uses_geometric_wetting:
             self._geometric_wetting_halos = []
-            self._geometric_wetting_orders = []  # per component and boundary, the kernel's row order per shard
             self.geometric_wetting_data, self.geometric_fluid_mask = self._create_geometric_wetting_data()
             self.local_geometric_wetting = self._build_local_geometric_wetting_kernels(scalar_spec)
         self.geometric_wall_correction_data = self._create_geometric_wall_correction_data() if uses_geometric_wetting else [None] * self.n_components
@@ -399,18 +399,35 @@ class Multiphase(LBMBase):
         return solid_mask
 
     def _create_geometric_force_mask(self, fluid_mask):
-        """Disable geometric force where no opposite D3Q lattice-neighbor pair resolves a pore passage."""
+        """
+        Disable the geometric-wetting force at fluid nodes in unresolved pockets, where the psi-gradient stencil reads almost
+        only wall densities. A fluid node is resolved when an opposite lattice-neighbor pair is fluid (a passage through it), or
+        when its solid neighbors lie in an open half-space: every neighbor c with c.m <= 0, m the sum of the solid neighbor
+        directions, is fluid. The second test keeps the force at the concave steps of staircased curved walls (solid at +x, +y
+        and +z, open fluid behind), where zeroing it drives spurious currents of several times the bulk level at the contact line.
+        """
         if self.dim != 3:
             return fluid_mask
-        resolved = np.zeros_like(fluid_mask)
+        axes = tuple(range(self.dim))
         directions = np.asarray(self.lattice.c, dtype=np.int32).T
+        directions = directions[np.any(directions != 0, axis=1)]
+        resolved = np.zeros_like(fluid_mask)
         for direction in directions:
-            nonzero = np.flatnonzero(direction)
-            if len(nonzero) == 0 or direction[nonzero[0]] < 0:
+            if direction[np.flatnonzero(direction)[0]] < 0:
                 continue
-            positive = np.roll(fluid_mask, tuple(direction), axis=tuple(range(self.dim)))
-            negative = np.roll(fluid_mask, tuple(-direction), axis=tuple(range(self.dim)))
+            positive = np.roll(fluid_mask, tuple(direction), axis=axes)
+            negative = np.roll(fluid_mask, tuple(-direction), axis=axes)
             resolved |= positive & negative
+        # Half-space test, only at the nodes the pair test leaves out (few)
+        rows = np.flatnonzero((fluid_mask & ~resolved).reshape(-1))
+        if len(rows):
+            nodes = np.stack(np.unravel_index(rows, fluid_mask.shape), axis=-1)
+            neighbors = np.mod(nodes[:, None, :] + directions[None], fluid_mask.shape)  # (n, q - 1, dim)
+            fluid = fluid_mask[tuple(np.moveaxis(neighbors, -1, 0))]
+            m = (~fluid).astype(np.int64) @ directions  # (n, dim)
+            behind = (m @ directions.T) <= 0  # (n, q - 1)
+            half_space = np.all(fluid | ~behind, axis=1) & np.any(~fluid, axis=1)
+            resolved.reshape(-1)[rows[half_space]] = True
         return fluid_mask & resolved
 
     def _compute_geometric_normals(self, bc, solid_mask, indices=None, source_rows=None):
@@ -454,19 +471,24 @@ class Multiphase(LBMBase):
         c = c[np.linalg.norm(c, axis=1) > 0]
         missing_normal = np.linalg.norm(normals, axis=1) <= 1e-12
         missing_rows = np.flatnonzero(missing_normal)
-        accumulated = np.zeros((len(missing_rows), self.dim), dtype=np.float64)
         domain_shape = np.asarray(solid_mask.shape, dtype=np.int64)
-        # Keep lattice-direction accumulation order unchanged, but evaluate every boundary node together.
-        for direction in c:
-            neighbors = indices[missing_rows] + direction
-            in_bounds = np.all((neighbors >= 0) & (neighbors < domain_shape), axis=1)
-            in_bounds_rows = np.flatnonzero(in_bounds)
-            if len(in_bounds_rows) == 0:
-                continue
-            fluid = ~solid_mask[tuple(neighbors[in_bounds_rows].T)]
-            accumulated[in_bounds_rows[fluid]] += direction / np.linalg.norm(direction)
-        normal_norm = np.linalg.norm(accumulated, axis=1, keepdims=True)
-        normals[missing_rows] = np.divide(accumulated, normal_norm, out=np.zeros_like(accumulated), where=normal_norm > 1e-12)
+
+        def neighbor_normals(nodes):
+            accumulated = np.zeros((len(nodes), self.dim), dtype=np.float64)
+            # Keep lattice-direction accumulation order unchanged, but evaluate every boundary node together.
+            for direction in c:
+                neighbors = nodes + direction
+                in_bounds = np.all((neighbors >= 0) & (neighbors < domain_shape), axis=1)
+                in_bounds_rows = np.flatnonzero(in_bounds)
+                if len(in_bounds_rows) == 0:
+                    continue
+                fluid = ~solid_mask[tuple(neighbors[in_bounds_rows].T)]
+                accumulated[in_bounds_rows[fluid]] += direction / np.linalg.norm(direction)
+            normal_norm = np.linalg.norm(accumulated, axis=1, keepdims=True)
+            return np.divide(accumulated, normal_norm, out=np.zeros_like(accumulated), where=normal_norm > 1e-12)
+
+        if len(missing_rows):
+            normals[missing_rows] = _by_row_blocks(neighbor_normals, len(missing_rows), indices[missing_rows])
 
         return normals
 
@@ -518,22 +540,24 @@ class Multiphase(LBMBase):
         """
         directions = np.array(self.lattice.c, dtype=np.int64).T
         directions = directions[np.linalg.norm(directions, axis=1) > 0]
-        interface = np.zeros((indices.shape[0],), dtype=bool)
         domain_shape = np.asarray(solid_mask.shape, dtype=np.int64)
-        # Preserve direction order and early acceptance while replacing the per-node Python loop with bulk indexing.
-        for direction in directions:
-            unresolved_rows = np.flatnonzero(~interface)
-            if len(unresolved_rows) == 0:
-                break
-            neighbors = indices[unresolved_rows] + direction
-            in_bounds = np.all((neighbors >= 0) & (neighbors < domain_shape), axis=1)
-            in_bounds_rows = np.flatnonzero(in_bounds)
-            if len(in_bounds_rows) == 0:
-                continue
-            fluid = ~solid_mask[tuple(neighbors[in_bounds_rows].T)]
-            interface[unresolved_rows[in_bounds_rows[fluid]]] = True
 
-        return interface
+        def touches_fluid(nodes):
+            interface = np.zeros((nodes.shape[0],), dtype=bool)
+            for direction in directions:
+                unresolved_rows = np.flatnonzero(~interface)
+                if len(unresolved_rows) == 0:
+                    break
+                neighbors = nodes[unresolved_rows] + direction
+                in_bounds = np.all((neighbors >= 0) & (neighbors < domain_shape), axis=1)
+                in_bounds_rows = np.flatnonzero(in_bounds)
+                if len(in_bounds_rows) == 0:
+                    continue
+                fluid = ~solid_mask[tuple(neighbors[in_bounds_rows].T)]
+                interface[unresolved_rows[in_bounds_rows[fluid]]] = True
+            return interface
+
+        return _by_row_blocks(touches_fluid, len(indices), np.asarray(indices))
 
     def _stencil_reach_wall_rows(self, wall_indices, member_mask, solid_mask):
         """
@@ -562,21 +586,29 @@ class Multiphase(LBMBase):
         if reach < 2 or len(wall_indices) == 0:
             return np.zeros((0, self.dim), dtype=wall_indices.dtype), np.zeros((0,), dtype=np.int64)
         shape = np.asarray(solid_mask.shape, dtype=np.int64)
-        taken = np.zeros(solid_mask.shape, dtype=bool)
-        taken[tuple(wall_indices.T)] = True
+        strides = np.cumprod([1, *shape[:0:-1]])[::-1]  # of the linear index
+        walls = np.asarray(wall_indices, dtype=np.int64)
+        wall_lin = walls @ strides
+        member, solid = member_mask.reshape(-1), solid_mask.reshape(-1)
+        taken = np.zeros(solid.shape, dtype=bool)
+        taken[wall_lin] = True
         inner, sources = [], []
         directions = np.array(self.lattice.c, dtype=np.int64).T
         for direction in directions[np.any(directions != 0, axis=1)]:
-            behind = wall_indices - direction
-            front = wall_indices + direction
-            ok = np.all((behind >= 0) & (behind < shape), axis=1) & np.all((front >= 0) & (front < shape), axis=1)
+            # Both s = w - c and w + c inside the (padded) mask: per axis the wall coordinate leaves room on both sides
+            room = np.abs(direction)
+            ok = np.all((walls >= room) & (walls < shape - room), axis=1)
             rows = np.flatnonzero(ok)
-            rows = rows[member_mask[tuple(behind[rows].T)] & ~solid_mask[tuple(front[rows].T)] & ~taken[tuple(behind[rows].T)]]
+            step = int(direction @ strides)
+            behind = wall_lin[rows] - step
+            keep = member[behind] & ~solid[wall_lin[rows] + step] & ~taken[behind]
+            rows, behind = rows[keep], behind[keep]
             # One wall row per reached node (the first direction, then the first wall row)
-            _, first = np.unique(np.ravel_multi_index(tuple(behind[rows].T), solid_mask.shape), return_index=True)
-            rows = rows[np.sort(first)]
-            taken[tuple(behind[rows].T)] = True
-            inner.append(behind[rows])
+            _, first = np.unique(behind, return_index=True)
+            first = np.sort(first)
+            rows, behind = rows[first], behind[first]
+            taken[behind] = True
+            inner.append(walls[rows] - direction)
             sources.append(rows)
         return np.concatenate(inner).astype(wall_indices.dtype), np.concatenate(sources)
 
@@ -584,7 +616,12 @@ class Multiphase(LBMBase):
         """The sample points of interpolation data (_build_interpolation_data): the weighted mean of the stencil nodes (exact for
         multilinear and Catmull-Rom weights, which reproduce linear functions)."""
         indices, weights = point
-        return np.sum(np.asarray(weights, dtype=np.float64)[..., None] * np.asarray(indices, dtype=np.float64), axis=1)
+        return _by_row_blocks(
+            lambda i, w: np.sum(np.asarray(w, dtype=np.float64)[..., None] * np.asarray(i, dtype=np.float64), axis=1),
+            len(weights),
+            np.asarray(indices),
+            np.asarray(weights),
+        )
 
     def _append_wall_rows(self, data, inner_indices, source_rows, solid_mask):
         """
@@ -606,17 +643,20 @@ class Multiphase(LBMBase):
 
         def extend(point):
             old = tuple(np.asarray(array)[source_rows] for array in point)
-            sample = inner + 2.0 * (self._interpolation_points(point)[source_rows] - wall)
+            sample = inner + 2.0 * (self._interpolation_points(old) - wall)
             rounded = np.round(sample)
             sample = np.where(np.isclose(sample, rounded, atol=1e-5), rounded, sample)
             valid = np.all((sample >= 0) & (sample <= shape - 1), axis=1)
             valid[valid] = self._uses_only_fluid_nodes_batch(sample[valid], solid_mask)
             new = self._build_interpolation_data(np.where(valid[:, None], sample, wall), solid_mask)
-            row_mask = lambda array: valid.reshape((-1,) + (1,) * (np.ndim(array) - 1))
-            return tuple(
-                np.concatenate([np.asarray(array), np.where(row_mask(n), n, o).astype(np.asarray(array).dtype)])
-                for array, n, o in zip(point, new, old, strict=True)
-            )
+
+            def extended(array, n, o):
+                rows = _by_row_blocks(
+                    lambda v, n, o: np.where(v.reshape((-1,) + (1,) * (n.ndim - 1)), n, o).astype(array.dtype), len(valid), valid, n, o
+                )
+                return np.concatenate([array, rows])
+
+            return tuple(extended(np.asarray(array), n, o) for array, n, o in zip(point, new, old, strict=True))
 
         data = dict(data)
         data["indices"] = tuple(
@@ -870,56 +910,85 @@ class Multiphase(LBMBase):
         data (tuple): (indices, weights): int32 node indices of shape (n, S, dim) and weights of shape (n, S).
         """
         points = np.asarray(points, dtype=np.float64)
+        return _by_row_blocks(partial(self._interpolation_data_rows, solid_mask=solid_mask), len(points), points)
+
+    def _interpolation_data_rows(self, points, solid_mask):
+        """_build_interpolation_data of a block of rows."""
         rounded = np.round(points)
         points = np.where(np.abs(points - rounded) < 1e-9, rounded, points)
         compute_dtype = np.dtype(self.precision_policy.compute_dtype)
         shape = np.asarray(solid_mask.shape, dtype=np.int64)
-        lower = np.floor(points).astype(np.int64)
+        index_type = np.int32 if np.prod(shape) < 2**31 else np.int64
+        lower = np.floor(points).astype(index_type)
         frac = points - lower
 
-        # Multilinear: the 2^dim cell corners (indices clipped to the domain)
+        # Multilinear: the 2^dim cell corners (indices clipped to the domain), the weights the products over the axes
         corners = np.array([[(k >> axis) & 1 for axis in range(self.dim)] for k in range(2**self.dim)], dtype=np.int64)
-        linear_indices = np.clip(lower[:, None, :] + corners[None], 0, shape - 1)
-        linear_weights = np.prod(np.where(corners[None] == 1, frac[:, None, :], 1.0 - frac[:, None, :]), axis=-1)
+        linear_indices = np.clip(lower[:, None, :] + corners[None].astype(index_type), 0, (shape - 1).astype(index_type))
+        factors = [(1.0 - frac[:, axis], frac[:, axis]) for axis in range(self.dim)]
+        linear_weights = np.empty((len(points), len(corners)))
+        for k, corner in enumerate(corners):
+            weight = factors[0][corner[0]]
+            for axis in range(1, self.dim):
+                weight = weight * factors[axis][corner[axis]]
+            linear_weights[:, k] = weight
         if self.geometric_interpolation == "linear":
             return linear_indices.astype(np.int32), linear_weights.astype(compute_dtype)
 
         # Catmull-Rom along the fractional axes: slot j holds the j-th fractional axis of each point (or none)
         slots = self.dim - 1
         fractional = frac > 1e-9
-        order = np.argsort(~fractional, axis=1, kind="stable")[:, :slots]
+        # The first slots axes in the stable order fractional axes first, per pattern of fractional axes
+        bits = fractional.astype(np.int64) @ (1 << np.arange(self.dim))
+        patterns = np.array([[(code >> axis) & 1 for axis in range(self.dim)] for code in range(2**self.dim)], dtype=bool)
+        order = np.argsort(~patterns, axis=1, kind="stable")[:, :slots][bits]
         slot_used = np.take_along_axis(fractional, order, axis=1)
         offsets = np.array(np.meshgrid(*([np.arange(-1, 3)] * slots), indexing="ij")).reshape(slots, -1).T  # (4^slots, slots)
 
-        def catmull_rom(o, t):
-            return np.select(
-                [o == -1, o == 0, o == 1, o == 2],
+        def catmull_rom(t):
+            """The weights of the nodes at offsets -1, 0, 1, 2, shape (n, 4)."""
+            return np.concatenate(
                 [0.5 * (-t + 2 * t**2 - t**3), 0.5 * (2 - 5 * t**2 + 3 * t**3), 0.5 * (t + 4 * t**2 - 3 * t**3), 0.5 * (-(t**2) + t**3)],
+                axis=1,
             )
 
         n = len(points)
-        cubic_indices = np.repeat(lower[:, None, :], len(offsets), axis=1)
-        cubic_weights = np.ones((n, len(offsets)))
+        size = len(offsets)
+        # Per slot the weights of its four nodes: Catmull-Rom along its axis, or (unused slot) only the middle node
+        cubic_weights = np.ones((n, size))
+        pattern = np.zeros(n, dtype=np.int64)  # the slots' axes and use, which fix the stencil's node offsets
         for slot in range(slots):
             axis = order[:, slot]
-            o = offsets[None, :, slot]
             t = np.take_along_axis(frac, axis[:, None], axis=1)
             used = slot_used[:, slot : slot + 1]
-            cubic_weights *= np.where(used, catmull_rom(o, t), (o == 0).astype(np.float64))
-            shift = np.where(used, o, 0)
-            cubic_indices[np.arange(n)[:, None], np.arange(len(offsets))[None, :], axis[:, None]] += shift
+            cubic_weights *= np.where(used, catmull_rom(t), (np.arange(-1, 3) == 0).astype(np.float64)[None])[:, offsets[:, slot] + 1]
+            pattern = (pattern * self.dim + axis) * 2 + used[:, 0]
+        # Node offsets of every pattern, (patterns, S, dim): slot j shifts its axis by its offset when used
+        table = np.zeros(((2 * self.dim) ** slots, size, self.dim), dtype=np.int64)
+        for code in range(len(table)):
+            rest = code
+            for slot in reversed(range(slots)):
+                used, rest = rest % 2, rest // 2
+                axis, rest = rest % self.dim, rest // self.dim
+                if used:
+                    table[code, :, axis] += offsets[:, slot]
+        cubic_indices = lower[:, None, :] + table.astype(index_type)[pattern]  # (n, S, dim)
 
         active = np.abs(cubic_weights) > 1e-12
-        inside = np.all((cubic_indices >= 0) & (cubic_indices < shape), axis=-1)
+        inside = np.ones((n, size), dtype=bool)
+        for axis in range(self.dim):
+            inside &= (cubic_indices[..., axis] >= 0) & (cubic_indices[..., axis] < shape[axis])
+        cubic_indices = np.clip(cubic_indices, 0, (shape - 1).astype(index_type))
+        flat = cubic_indices[..., 0]  # linear index of the clipped node, for the solid lookup
+        for axis in range(1, self.dim):
+            flat = flat * index_type(shape[axis]) + cubic_indices[..., axis]
         valid = np.all(~active | inside, axis=1) & (fractional.sum(axis=1) <= slots)
-        safe = np.clip(cubic_indices, 0, shape - 1)
-        valid &= np.all(~active | ~solid_mask[tuple(np.moveaxis(safe, -1, 0))], axis=1)
+        valid &= np.all(~active | ~solid_mask.reshape(-1)[flat], axis=1)
 
-        size = len(offsets)
         pad = size - linear_indices.shape[1]
         padded_indices = np.concatenate([linear_indices, np.repeat(linear_indices[:, :1], pad, axis=1)], axis=1)
         padded_weights = np.concatenate([linear_weights, np.zeros((n, pad))], axis=1)
-        indices = np.where(valid[:, None, None], np.clip(cubic_indices, 0, shape - 1), padded_indices)
+        indices = np.where(valid[:, None, None], cubic_indices, padded_indices)
         weights = np.where(valid[:, None], cubic_weights, padded_weights)
         return indices.astype(np.int32), weights.astype(compute_dtype)
 
@@ -931,7 +1000,9 @@ class Multiphase(LBMBase):
         (the ray passes through solid; the device version of _ray_passes_through_solid).
 
         Plain JAX: one ray is a lax.while_loop, vectorized over the rays with vmap (all rays advance together until the last
-        one finishes). The arithmetic is the same float64 sequence as the CPU path (_first_fluid_mesh_intersection).
+        one finishes). The arithmetic is the same float64 sequence as the CPU path (_first_fluid_mesh_intersection). A ray stops
+        unresolved past its limit (the ray parameter beyond which _characteristic_length_ok rejects the sample anyway), so the
+        loop runs over a few crossings instead of across the domain.
 
         Parameters
         ----------
@@ -939,7 +1010,8 @@ class Multiphase(LBMBase):
 
         Returns
         -------
-        (callable): fn(indices (ray_count, 3) int32, directions (ray_count, 3) float64, solid (nx, ny, nz) bool) ->
+        (callable): fn(indices (ray_count, 3) int32, directions (ray_count, 3) float64, limits (ray_count,) float64,
+            solid (nx, ny, nz) bool) ->
             (points (ray_count, 3) float64, valid (ray_count,) bool, through (ray_count,) bool).
         """
         nx, ny, nz = self.nx, self.ny, self.nz
@@ -955,7 +1027,7 @@ class Multiphase(LBMBase):
             tie = jnp.where(even_lower, lower, upper)
             return jnp.where(fraction < 0.5, lower, jnp.where(fraction > 0.5, upper, tie)) / scale
 
-        def trace(index, direction, solid):
+        def trace(index, direction, limit, solid):
             nx, ny, nz = solid.shape  # the (periodically padded) mask, see _create_geometric_wetting_data
             index = tuple(index[axis] for axis in range(3))
             direction = tuple(direction[axis] for axis in range(3))
@@ -989,7 +1061,7 @@ class Multiphase(LBMBase):
                 t1 = jnp.where(active[1] & (k1 <= max_steps), round_half_to_even(k1 / absolute[1], 1e12), jnp.inf)
                 t2 = jnp.where(active[2] & (k2 <= max_steps), round_half_to_even(k2 / absolute[2], 1e12), jnp.inf)
                 value = jnp.minimum(jnp.minimum(t0, t1), t2)
-                finite = jnp.isfinite(value)
+                finite = jnp.isfinite(value) & (value <= limit)
                 safe_value = jnp.where(finite, value, 0.0)
                 point = tuple(index[axis] + safe_value * direction[axis] for axis in range(3))
                 point = tuple(
@@ -1044,17 +1116,22 @@ class Multiphase(LBMBase):
             result = jax.lax.while_loop(condition, body, (0, 1, 1, 1, *initial_point, False, False, False))
             return jnp.stack(result[4:7]), result[7], result[8]
 
-        return jax.jit(jax.vmap(trace, in_axes=(0, 0, None)))
+        return jax.jit(jax.vmap(trace, in_axes=(0, 0, 0, None)))
 
-    def _first_fluid_mesh_intersection_gpu(self, indices, directions, solid_mask, return_through=False):
+    def _first_fluid_mesh_intersection_gpu(self, indices, directions, solid_mask, return_through=False, max_distance=None):
         """Trace 3D characteristic rays on every local GPU with bounded temporary device memory. Returns (points, valid), and
-        with return_through also whether each ray passed through solid before its point (see _ray_passes_through_solid)."""
+        with return_through also whether each ray passed through solid before its point (see _ray_passes_through_solid).
+        A ray whose first fluid crossing lies further than max_distance (per ray, default unbounded) is unresolved."""
         devices = tuple(device for device in jax.local_devices() if device.platform == "gpu")
         if not devices:
             raise RuntimeError("GPU geometric preprocessing requested, but no local GPU is available.")
 
         indices = np.asarray(indices, dtype=np.int32)
         directions = np.asarray(directions, dtype=np.float64)
+        if max_distance is None:
+            limits = np.full(len(indices), np.inf)
+        else:  # in units of the ray parameter (a small margin: the length test on the host decides at the limit)
+            limits = (np.asarray(max_distance, dtype=np.float64) + 1e-6) / np.maximum(np.linalg.norm(directions, axis=1), 1e-300)
         points = np.empty_like(directions)
         valid = np.empty((len(indices),), dtype=bool)
         through = np.empty((len(indices),), dtype=bool)
@@ -1077,12 +1154,15 @@ class Multiphase(LBMBase):
                     count = stop - start
                     batch_indices = np.zeros((batch_size, 3), dtype=np.int32)
                     batch_directions = np.zeros((batch_size, 3), dtype=np.float64)
+                    batch_limits = np.zeros((batch_size,), dtype=np.float64)
                     batch_indices[:count] = indices[start:stop]
                     batch_directions[:count] = directions[start:stop]
+                    batch_limits[:count] = limits[start:stop]
                     with jax.default_device(device):
                         output = kernel(
                             jax.device_put(batch_indices, device),
                             jax.device_put(batch_directions, device),
+                            jax.device_put(batch_limits, device),
                             device_mask,
                         )
                     pending.append((start, stop, output))
@@ -1154,7 +1234,12 @@ class Multiphase(LBMBase):
         Such rays are dropped like rays through solid (the node's other samples replace them).
         """
         distance = np.linalg.norm(np.asarray(points, dtype=np.float64) - np.asarray(indices, dtype=np.float64), axis=-1)
-        return distance <= 3.0 / np.maximum(np.abs(np.sin(theta)), 1e-3) + 2.0
+        return distance <= Multiphase._characteristic_length_limit(theta)
+
+    @staticmethod
+    def _characteristic_length_limit(theta):
+        """Largest distance of a characteristic sample from its wall node (see _characteristic_length_ok)."""
+        return 3.0 / np.maximum(np.abs(np.sin(theta)), 1e-3) + 2.0
 
     def _build_geometric_3d_characteristic_data(self, indices, normals, theta, solid_mask):
         """
@@ -1208,7 +1293,9 @@ class Multiphase(LBMBase):
             directions = cos_angle[:, None] * normals + sin_angle[:, None] * tangent_direction
             if use_gpu:
                 try:
-                    points, valid, through = self._first_fluid_mesh_intersection_gpu(indices, directions, solid_mask, return_through=True)
+                    points, valid, through = self._first_fluid_mesh_intersection_gpu(
+                        indices, directions, solid_mask, return_through=True, max_distance=self._characteristic_length_limit(theta)
+                    )
                 except Exception as error:
                     if self.geometric_preprocessing_backend == "gpu":
                         raise
@@ -1281,16 +1368,20 @@ class Multiphase(LBMBase):
         the periodic domain, shape (n, K, 2, dim); and whether the nearest node is fluid, shape (n, K).
         """
         shape = np.asarray(solid_mask.shape, dtype=np.int64)
-        walls = np.asarray(walls, dtype=np.int64)[:, None, :]
-        node = lambda t: np.mod(np.round(walls + t * offsets).astype(np.int64), shape)
-        fluid = lambda nodes: ~solid_mask[tuple(np.moveaxis(nodes, -1, 0))]
-        near, far = node(1.0), node(2.0)
-        # The far node only along a clear path from the sample: past a thin grain it would be another pore's density
-        clear = fluid(far)
-        for t in (1.25, 1.5, 1.75):
-            clear &= fluid(node(t))
-        far = np.where(clear[..., None], far, near)
-        return np.stack([near, far], axis=2), fluid(near)
+
+        def rows(walls, offsets):
+            walls = walls.astype(np.int64)[:, None, :]
+            node = lambda t: np.mod(np.round(walls + t * offsets).astype(np.int64), shape)
+            fluid = lambda nodes: ~solid_mask[tuple(np.moveaxis(nodes, -1, 0))]
+            near, far = node(1.0), node(2.0)
+            # The far node only along a clear path from the sample: past a thin grain it would be another pore's density
+            clear = fluid(far)
+            for t in (1.25, 1.5, 1.75):
+                clear &= fluid(node(t))
+            far = np.where(clear[..., None], far, near)
+            return np.stack([near, far], axis=2), fluid(near)
+
+        return _by_row_blocks(rows, len(walls), np.asarray(walls), np.asarray(offsets))
 
     @staticmethod
     def _geometric_linear_samples(walls, offsets, solid_mask):
@@ -1299,6 +1390,13 @@ class Multiphase(LBMBase):
         wrapped into the periodic domain, shape (n, K, 2^dim, dim), their weights (zero for the corners a sample on a grid
         line or plane does not use), and whether all corners with weight are fluid, shape (n, K).
         """
+        return _by_row_blocks(
+            partial(Multiphase._geometric_linear_sample_rows, solid_mask=solid_mask), len(walls), np.asarray(walls), np.asarray(offsets)
+        )
+
+    @staticmethod
+    def _geometric_linear_sample_rows(walls, offsets, solid_mask):
+        """_geometric_linear_samples of a block of rows."""
         shape = np.asarray(solid_mask.shape, dtype=np.int64)
         dim = len(shape)
         points = np.asarray(walls, dtype=np.float64)[:, None, :] + offsets
@@ -1318,11 +1416,12 @@ class Multiphase(LBMBase):
     def _unpad_wall_samples(indices, theta, points, pad):
         """First-layer wall nodes and their samples in domain coordinates; the sample stencils are shifted but not wrapped,
         so that their weighted means stay the sample points (the wall-population correction wraps the nodes itself)."""
-        offset = np.asarray(pad, dtype=np.int64)
+        offset = np.asarray(pad, dtype=np.int32)
+        shift = lambda rows: rows.astype(np.int32) - offset
         return (
             np.asarray(indices, dtype=np.int64) - offset,
             theta,
-            tuple((np.asarray(index, dtype=np.int64) - offset, weight) for index, weight in points),
+            tuple((_by_row_blocks(shift, len(weight), np.asarray(index)), weight) for index, weight in points),
         )
 
     def _unpad_geometric_data(self, data, pad, shape, solid_mask=None):
@@ -1342,8 +1441,16 @@ class Multiphase(LBMBase):
         sample_offsets = np.stack([self._interpolation_points(point) for point in points], axis=1) - padded_nodes[:, None, :]
 
         def unpad(point):
-            index, weight = point
-            return np.mod(np.asarray(index, dtype=np.int64)[keep] - offset, shape_array).astype(np.int32), np.asarray(weight)[keep]
+            index, weight = np.asarray(point[0]), np.asarray(point[1])
+
+            def wrap(rows):
+                # Shifted nodes lie within one period of the domain (the margin is at most the domain size)
+                nodes = index[rows] - offset.astype(np.int32)
+                period = shape_array.astype(np.int32)
+                nodes = np.where(nodes < 0, nodes + period, nodes)
+                return np.where(nodes >= period, nodes - period, nodes).astype(np.int32), weight[rows]
+
+            return _by_row_blocks(wrap, len(keep), keep)
 
         result = dict(data)
         result["indices"] = tuple(np.asarray(column, dtype=np.int32) for column in nodes[keep].T)
@@ -1352,7 +1459,6 @@ class Multiphase(LBMBase):
         # The wall rows come first and are all kept (distinct domain nodes), so the source rows stay valid
         result["source"] = np.asarray(data.get("source", np.arange(len(nodes))))[keep]
         if solid_mask is not None:
-            result["score_nodes"], result["score_ok"] = self._geometric_score_nodes(nodes[keep], sample_offsets[keep], solid_mask)
             result["linear_nodes"], result["linear_weights"], result["linear_ok"] = self._geometric_linear_samples(
                 nodes[keep], sample_offsets[keep], solid_mask
             )
@@ -1806,41 +1912,36 @@ class Multiphase(LBMBase):
         Returns (data, halo width, or None for the global form).
         """
         if not component_data:
-            self._geometric_wetting_orders.append([])
             return component_data, None
         halo = max(self._geometric_wetting_reach(data) for data in component_data)
         if self._GEOMETRIC_WETTING_FORM == "global" or (self.n_devices > 1 and halo > self.nx // self.n_devices):
             halo = None
-        localized = [self._device_geometric_wetting_data(data, halo) for data in component_data]
-        self._geometric_wetting_orders.append([order for _, order in localized])
-        return [arrays for arrays, _ in localized], halo
+        return [self._device_geometric_wetting_data(data, halo) for data in component_data], halo
 
     def _geometric_wetting_points(self, data):
         return data["points"] if self.dim == 3 else (data["point_1"], data["point_2"])
 
     def _geometric_wetting_reach(self, data):
-        """Largest periodic x distance from a wall node to a node it reads (sample stencils, multilinear corners, nearest nodes),
-        at least 1."""
+        """Largest periodic x distance from a wall node to a node it reads (sample stencils, multilinear corners), at least 1."""
         wall_x = np.asarray(data["indices"][0], dtype=np.int64)
+        nodes = [(np.asarray(index)[..., 0], np.asarray(weight)) for index, weight in self._geometric_wetting_points(data)]
+        nodes.append((np.asarray(data["linear_nodes"])[..., 0].reshape(len(wall_x), -1), np.asarray(data["linear_weights"]).reshape(len(wall_x), -1)))
+
+        def rows_reach(wall, x, weight):
+            dx = (x.astype(np.int64) - wall[:, None] + self.nx // 2) % self.nx - self.nx // 2
+            return np.max(np.where(weight != 0, np.abs(dx), 0), axis=1)
+
         reach = 1
-        nodes = [(np.asarray(index, dtype=np.int64)[..., 0], np.asarray(weight) != 0) for index, weight in self._geometric_wetting_points(data)]
-        near_x = np.asarray(data["score_nodes"])[:, :, 0, 0]  # the nearest nodes (the far ones are the correction's)
-        nodes.append((near_x, np.ones(near_x.shape, dtype=bool)))
-        linear_x = np.asarray(data["linear_nodes"])[..., 0].reshape(len(wall_x), -1)
-        nodes.append((linear_x, np.asarray(data["linear_weights"]).reshape(len(wall_x), -1) != 0))
-        for x, active in nodes:
-            dx = (x - wall_x.reshape((-1,) + (1,) * (x.ndim - 1)) + self.nx // 2) % self.nx - self.nx // 2
-            if np.any(active):
-                reach = max(reach, int(np.abs(dx[active]).max()))
+        for x, weight in nodes:
+            if len(wall_x):
+                reach = max(reach, int(np.max(_by_row_blocks(rows_reach, len(wall_x), wall_x, x, weight))))
         return reach
 
     def _device_geometric_wetting_data(self, data, halo):
         """
-        Device form of one boundary's geometric-wetting data (see _geometric_wetting_m). Returns (arrays, row order): per
-        block, the wall nodes (linear index); per characteristic sample its nearest node, its multilinear corners and weights
-        and its interpolation stencil and weights (linear indices into the block's density source), whether the nearest node
-        and the corners are usable; the extremum to take; and per shard the data rows in the order of the kernel's output (the blocks one after the other, each
-        padded to its widest shard).
+        Device form of one boundary's geometric-wetting data (see _geometric_wetting_m): per block, the wall nodes (linear
+        index); per characteristic sample its multilinear corners and weights and its interpolation stencil and weights
+        (linear indices into the block's density source), and whether the corners are usable; the extremum to take.
 
         With a halo width, per shard: "interior", the wall nodes at least halo planes from both shard faces, which read only
         the shard's density; "edge", the others, which read an edge array of the halo x-planes of the neighbor shards
@@ -1858,21 +1959,20 @@ class Multiphase(LBMBase):
         edge_planes = local_nx + 2 * halo if thin else 6 * halo
         walls = np.stack([np.asarray(index, dtype=np.int64) for index in data["indices"]], axis=-1)
         points = self._geometric_wetting_points(data)
-        stencil = np.stack([np.asarray(index, dtype=np.int64) for index, _ in points], axis=1)  # (n, K, S, dim)
-        weights = np.stack([np.asarray(weight) for _, weight in points], axis=1)  # (n, K, S)
-        score_nodes = np.asarray(data["score_nodes"], dtype=np.int64)  # (n, K, 2, dim)
-        linear_nodes = np.asarray(data["linear_nodes"], dtype=np.int64)  # (n, K, 2^dim, dim)
+        linear_nodes = np.asarray(data["linear_nodes"])  # (n, K, 2^dim, dim)
         linear_weights = np.asarray(data["linear_weights"])
         # Only the corners with weight (a sample lies on a grid line or plane: at most 2^(dim - 1) of them)
-        order = np.argsort(linear_weights == 0, axis=-1, kind="stable")
         corners = max(1, int(np.max(np.sum(linear_weights != 0, axis=-1))))
-        order = order[..., :corners]
-        linear_nodes = np.take_along_axis(linear_nodes, order[..., None], axis=2)
-        linear_weights = np.take_along_axis(linear_weights, order, axis=2)
+
+        def with_weight(nodes, weights):
+            order = np.argsort(weights == 0, axis=-1, kind="stable")[..., :corners]
+            return np.take_along_axis(nodes, order[..., None], axis=2), np.take_along_axis(weights, order, axis=2)
+
+        linear_nodes, linear_weights = _by_row_blocks(with_weight, len(linear_nodes), linear_nodes, linear_weights)
         theta = np.asarray(data["theta"]).reshape(-1)
         owner = walls[:, 0] // local_nx
         local_x = walls[:, 0] - owner * local_nx
-        K, S = stencil.shape[1:3]
+        K, S = len(points), np.asarray(points[0][1]).shape[1]
         dtype = np.dtype(self.precision_policy.compute_dtype)
 
         def plane_of(x, edge):
@@ -1883,25 +1983,17 @@ class Multiphase(LBMBase):
                 return np.where((x >= 0) & (x < local_nx), x, -1)
             if thin:
                 return np.where((x >= -halo) & (x < local_nx + halo), x + halo, -1)
-            return np.select(
-                [
-                    (x >= -halo) & (x < 0),
-                    (x >= 0) & (x < 2 * halo),
-                    (x >= local_nx - 2 * halo) & (x < local_nx),
-                    (x >= local_nx) & (x < local_nx + halo),
-                ],
-                [x + halo, x + halo, x - local_nx + 5 * halo, x - local_nx + 5 * halo],
-                -1,
+            # The halo and first 2 * halo planes, then the last 2 * halo planes and the halo (disjoint: local_nx >= 4 * halo)
+            return np.where(
+                (x >= -halo) & (x < 2 * halo), x + halo, np.where((x >= local_nx - 2 * halo) & (x < local_nx + halo), x - local_nx + 5 * halo, -1)
             )
 
         def block(rows_per_device, edge):
             planes = edge_planes if edge else local_shape[0]
-            sentinel = planes * plane
+            sentinel = 0  # unused corners and stencil nodes: node 0 with weight zero (in range, see _geometric_wetting_rows)
             n = max(1, max(len(rows) for rows in rows_per_device))
             out = {
                 "wall_lin": np.full((devices, n), int(np.prod(local_shape)), dtype=np.int32),
-                "near_lin": np.full((devices, n, K), sentinel, dtype=np.int32),
-                "near_ok": np.zeros((devices, n, K), dtype=bool),
                 "linear_lin": np.full((devices, n, K, corners), sentinel, dtype=np.int32),
                 "linear_weights": np.zeros((devices, n, K, corners), dtype=dtype),
                 "linear_ok": np.zeros((devices, n, K), dtype=bool),
@@ -1911,13 +2003,35 @@ class Multiphase(LBMBase):
             }
 
             def lin(nodes, rows):
-                wall_x = walls[rows][:, 0].reshape((-1,) + (1,) * (nodes.ndim - 2))
+                """Linear indices into the block's density source of nodes (rows, ..., dim) of the wall rows, and whether
+                there."""
+                wall_x = walls[rows, 0].astype(np.int32).reshape((-1,) + (1,) * (nodes.ndim - 2))
                 dx = (nodes[..., 0] - wall_x + self.nx // 2) % self.nx - self.nx // 2
-                x = plane_of(local_x[rows].reshape(wall_x.shape) + dx, edge)
+                x = plane_of(local_x[rows].astype(np.int32).reshape(wall_x.shape) + dx, edge)
                 inside = x >= 0
-                nodes = nodes.copy()
-                nodes[..., 0] = np.where(inside, x, 0)
-                return np.ravel_multi_index(tuple(np.moveaxis(nodes, -1, 0)), (planes, *local_shape[1:])), inside
+                index = np.where(inside, x, 0)
+                for axis in range(1, self.dim):
+                    index = index * local_shape[axis] + nodes[..., axis]
+                return index, inside
+
+            stencils = [(np.asarray(stencil), np.asarray(weights)) for stencil, weights in points]
+            linear_ok = np.asarray(data["linear_ok"])
+
+            def fill(d, rows, start, stop):
+                """The rows start:stop of shard d (each worker writes its own rows)."""
+                rows = rows[start:stop]
+                for k, (stencil, weights) in enumerate(stencils):
+                    index, inside = lin(stencil[rows], rows)
+                    weight = weights[rows]
+                    active = (weight != 0) & inside
+                    out["stencil_lin"][d, start:stop, k] = np.where(active, index, sentinel)
+                    out["weights"][d, start:stop, k] = np.where(active, weight, 0.0)
+                index, inside = lin(linear_nodes[rows], rows)
+                weight = linear_weights[rows]
+                used = weight != 0
+                out["linear_lin"][d, start:stop] = np.where(used & inside, index, sentinel)
+                out["linear_weights"][d, start:stop] = np.where(used & inside, weight, 0.0)
+                out["linear_ok"][d, start:stop] = linear_ok[rows] & np.all(inside | ~used, axis=-1)
 
             for d, rows in enumerate(rows_per_device):
                 count = len(rows)
@@ -1926,27 +2040,16 @@ class Multiphase(LBMBase):
                 local = walls[rows].copy()
                 local[:, 0] = local_x[rows]
                 out["wall_lin"][d, :count] = np.ravel_multi_index(tuple(local.T), local_shape)
-                index, inside = lin(stencil[rows], rows)
-                active = (weights[rows] != 0) & inside
-                out["stencil_lin"][d, :count] = np.where(active, index, sentinel)
-                out["weights"][d, :count] = np.where(active, weights[rows], 0.0)
-                index, inside = lin(score_nodes[rows][:, :, 0], rows)
-                out["near_lin"][d, :count] = np.where(inside, index, sentinel)
-                out["near_ok"][d, :count] = np.asarray(data["score_ok"])[rows] & inside
-                index, inside = lin(linear_nodes[rows], rows)
-                used = linear_weights[rows] != 0
-                out["linear_lin"][d, :count] = np.where(used & inside, index, sentinel)
-                out["linear_weights"][d, :count] = np.where(used & inside, linear_weights[rows], 0.0)
-                out["linear_ok"][d, :count] = np.asarray(data["linear_ok"])[rows] & np.all(inside | ~used, axis=-1)
                 out["select_max"][d, :count, 0] = theta[rows] <= np.pi / 2
+                starts = range(0, count, 32768)
+                with ThreadPoolExecutor(max_workers=min(len(starts), os.cpu_count() or 1)) as pool:
+                    list(pool.map(lambda start, d=d, rows=rows, count=count: fill(d, rows, start, min(start + 32768, count)), starts))
             if global_form:  # plain arrays, no shard axis
                 return {key: jnp.asarray(value[0]) for key, value in out.items()}, n
             types = {
                 "wall_lin": jnp.int32,
-                "near_lin": jnp.int32,
                 "linear_lin": jnp.int32,
                 "stencil_lin": jnp.int32,
-                "near_ok": jnp.bool_,
                 "linear_ok": jnp.bool_,
                 "select_max": jnp.bool_,
             }
@@ -1955,16 +2058,13 @@ class Multiphase(LBMBase):
         if global_form:
             interior = [np.arange(len(walls))]
             arrays, _ = block(interior, edge=False)
-            return {"interior": arrays}, interior
+            return {"interior": arrays}
         near_face = (local_x < halo) | (local_x >= local_nx - halo)
         interior = [np.flatnonzero((owner == d) & ~near_face) for d in range(devices)]
         edge = [np.flatnonzero((owner == d) & near_face) for d in range(devices)]
-        interior_arrays, width = block(interior, edge=False)
-        edge_arrays, edge_width = block(edge, edge=True)
-        # Output order per shard: the interior rows, then the edge rows, each padded to the widest shard (-1)
-        pad = lambda rows, n: np.pad(rows, (0, n - len(rows)), constant_values=-1)
-        order = [np.concatenate([pad(i, width), pad(e, edge_width)]) for i, e in zip(interior, edge, strict=True)]
-        return {"interior": interior_arrays, "edge": edge_arrays}, order
+        interior_arrays, _ = block(interior, edge=False)
+        edge_arrays, _ = block(edge, edge=True)
+        return {"interior": interior_arrays, "edge": edge_arrays}
 
     @staticmethod
     def _best_sample(score):
@@ -1986,47 +2086,33 @@ class Multiphase(LBMBase):
         index = jnp.where(chosen >= 0, rows * K + chosen, n * K)
         return array.reshape((n * K,) + array.shape[2:]).at[index].get(mode="fill", fill_value=fill)
 
-    # Geometric wetting near interfaces only: a wall node whose score densities (see _geometric_wetting_rows) all agree
-    # within this fraction of the fluid's density range sits in one uniform phase; it takes the score density directly
-    # (the value any interpolation there gives) and is left out of the bounce-back correction (which vanishes there)
-    _GEOMETRIC_WETTING_ACTIVITY = 1e-4
-
     def _geometric_wetting_rows(self, padded, data, rho_min, rho_max):
         """
         Wall densities of one block of wall nodes (see _geometric_wetting_m and _device_geometric_wetting_data): the extremum
         (largest for theta <= 90 degrees, smallest otherwise) of each wall node's characteristic samples, the samples
         compared by multilinear interpolation and the extremal one interpolated with its interpolation data (Catmull-Rom by
-        default), clipped to the fluid range. A wall node whose samples' nearest-node densities agree within
-        _GEOMETRIC_WETTING_ACTIVITY of the fluid range sits in a uniform phase: it takes the extremal nearest-node density
-        and reads nothing more. Returns (densities, -1 for the wall nodes in a uniform phase and 0 for the others, for the
-        bounce-back correction).
+        default), clipped to the fluid range. Every index is in range (the unused corners and stencil nodes point at node 0
+        with weight zero), so the gathers need no bounds checks: with the data passed as arguments rather than embedded,
+        such checks would be evaluated every step.
         """
         padded_rho = padded[..., 0]
-        size = padded_rho.shape[0]
         sign = 2 * data["select_max"].astype(padded.dtype) - 1  # (n, 1): +1 for the largest, -1 for the smallest
-        near = padded_rho.at[data["near_lin"]].get(mode="fill", fill_value=0.0)  # (n, K)
-        spread = jnp.max(jnp.where(data["near_ok"], near, -jnp.inf), axis=1) - jnp.min(jnp.where(data["near_ok"], near, jnp.inf), axis=1)
-        active = spread > self._GEOMETRIC_WETTING_ACTIVITY * (rho_max - rho_min)
-        uniform = jnp.max(jnp.where(data["near_ok"], sign * near, -jnp.inf), axis=1) * sign[:, 0]
-        # Compare the samples by multilinear interpolation (its corners with weight only). Masking the indices of the
-        # uniform-phase wall nodes would cost a pass over the index array: XLA does not fuse it into the gather
+        # Compare the samples by multilinear interpolation (its corners with weight only)
         n, K, _ = data["linear_lin"].shape
-        linear = jnp.sum(data["linear_weights"] * padded_rho.at[data["linear_lin"]].get(mode="fill", fill_value=0.0), axis=-1)  # (n, K)
+        linear = jnp.sum(data["linear_weights"] * padded_rho.at[data["linear_lin"]].get(mode="promise_in_bounds"), axis=-1)  # (n, K)
         chosen = self._best_sample(jnp.where(data["linear_ok"], sign * linear, -jnp.inf))
-        pick = jnp.where(active, jnp.arange(n, dtype=jnp.int32) * K + chosen, n * K)
-        stencil = data["stencil_lin"].reshape(n * K, -1).at[pick].get(mode="fill", fill_value=size)  # (n, S)
-        weights = data["weights"].reshape(n * K, -1).at[pick].get(mode="fill", fill_value=0.0)
-        interpolated = jnp.sum(weights[..., None] * padded.at[stencil].get(mode="fill", fill_value=0.0), axis=1)
-        rho_wall = jnp.where(active[:, None], interpolated, uniform[:, None])
-        return jnp.clip(rho_wall, rho_min, rho_max), jnp.where(active, 0, -1)
+        pick = jnp.arange(n, dtype=jnp.int32) * K + chosen
+        stencil = data["stencil_lin"].reshape(n * K, -1).at[pick].get(mode="promise_in_bounds")  # (n, S)
+        weights = data["weights"].reshape(n * K, -1).at[pick].get(mode="promise_in_bounds")
+        rho_wall = jnp.sum(weights[..., None] * padded.at[stencil].get(mode="promise_in_bounds"), axis=1)
+        return jnp.clip(rho_wall, rho_min, rho_max)
 
     def _geometric_wetting_m(self, rho, fluid_mask, component_data, halo):
         """
         Geometric wetting of one component, shard-local (see _device_geometric_wetting_data): the interior wall nodes read the
         shard's density, the edge ones an edge array that includes halo x-planes of the neighbor shards (one exchange of
         2 * halo planes of one scalar field, which the interior work overlaps), and every wall node gets the density of its
-        chosen characteristic sample (_geometric_wetting_rows). Returns the density and, per boundary, the chosen samples
-        (shard-local rows in the order of _device_geometric_wetting_data, for the bounce-back correction).
+        chosen characteristic sample (_geometric_wetting_rows). Returns the density.
         """
         rho_min = jax.lax.pmin(jnp.min(jnp.where(fluid_mask, rho, jnp.inf)), "x")
         rho_max = jax.lax.pmax(jnp.max(jnp.where(fluid_mask, rho, -jnp.inf)), "x")
@@ -2050,12 +2136,10 @@ class Multiphase(LBMBase):
             rows.append((interior, near))
         # Every sample before any write: a scatter into rho that a later gather still reads would copy rho
         flat, rows = jax.lax.optimization_barrier((flat, rows))
-        chosen = []
-        for data, ((rho_interior, chosen_interior), (rho_edge, chosen_edge)) in zip(component_data, rows, strict=True):
+        for data, (rho_interior, rho_edge) in zip(component_data, rows, strict=True):
             flat = flat.at[data["interior"]["wall_lin"][0]].set(rho_interior, mode="drop")
             flat = flat.at[data["edge"]["wall_lin"][0]].set(rho_edge, mode="drop")
-            chosen.append(jnp.concatenate([chosen_interior, chosen_edge])[None])
-        return flat.reshape(rho.shape), chosen
+        return flat.reshape(rho.shape)
 
     def _geometric_wetting_global(self, rho, fluid_mask, component_data):
         """Global form of _geometric_wetting_m (indices into the whole density, see _localize_component_wetting_data)."""
@@ -2063,9 +2147,9 @@ class Multiphase(LBMBase):
         rho_max = jnp.max(jnp.where(fluid_mask, rho, -jnp.inf))
         flat = rho.reshape(-1, rho.shape[-1])
         rows = [self._geometric_wetting_rows(flat, data["interior"], rho_min, rho_max) for data in component_data]
-        for data, (rho_wall, _) in zip(component_data, rows, strict=True):
+        for data, rho_wall in zip(component_data, rows, strict=True):
             flat = flat.at[data["interior"]["wall_lin"]].set(rho_wall, mode="drop")
-        return flat.reshape(rho.shape), [chosen for _, chosen in rows]
+        return flat.reshape(rho.shape)
 
     def _build_local_geometric_wetting_kernels(self, scalar_spec):
         """One geometric-wetting kernel per component (see _geometric_wetting_m), None without wetted walls."""
@@ -2083,7 +2167,7 @@ class Multiphase(LBMBase):
                             partial(self._geometric_wetting_m, halo=halo),
                             mesh=self.mesh,
                             in_specs=(scalar_spec, scalar_spec, data_specs),
-                            out_specs=(scalar_spec, [PartitionSpec("x")] * len(component_data)),
+                            out_specs=scalar_spec,
                             check_vma=False,
                         )
                     )
@@ -2104,8 +2188,7 @@ class Multiphase(LBMBase):
         on the same density iso-surface): D_i = G_i(s) - H_i(s + c_i), with G_i = g_i - 3 w_i c_i.j and H_i = g_opp(i) +
         3 w_i c_i.j, where j = rho u + F / 2 is the physical momentum. D is exact for any planar interface, vanishes in a
         uniform phase and for a uniform or linear shear flow (no slip is kept), and is evaluated at the sample's nearest node.
-        It is applied on planar wall faces only (edges and corners of staircased walls keep plain bounce-back), and only near
-        interfaces (see _GEOMETRIC_WETTING_ACTIVITY).
+        It is applied on planar wall faces only (edges and corners of staircased walls keep plain bounce-back).
 
         The sample is chosen per time step among the characteristic samples (2 in 2D, the cone samples in 3D): the one with
         the largest (theta <= 90 degrees) or smallest density summed at its node and at the node twice as far along its
@@ -2125,10 +2208,13 @@ class Multiphase(LBMBase):
         local_shape = self._local_shape()
         local_size = int(np.prod(local_shape))
         c = np.asarray(self.lattice.c, dtype=np.int64).T  # (q, dim)
-        shape_array = np.asarray(shape, dtype=np.int64)
 
         def lin(points):
-            return np.ravel_multi_index(tuple(np.moveaxis(np.mod(points, shape_array), -1, 0)), shape)
+            """Linear index of the nodes (..., dim), wrapped into the periodic domain."""
+            index = np.mod(points[..., 0], shape[0])
+            for axis in range(1, dim):
+                index = index * shape[axis] + np.mod(points[..., axis], shape[axis])
+            return index
 
         result = []
         for component, (BC, samples) in enumerate(zip(self.BCs, self._geometric_wall_samples, strict=True)):
@@ -2159,7 +2245,7 @@ class Multiphase(LBMBase):
 
             sample = lin(np.round(points).astype(np.int64))  # (n, K) nearest nodes
             sample_ok = fluid[sample]
-            # The score nodes of geometric wetting (same rule, same solid mask), for choosing samples without its choices
+            # The score nodes of the characteristic samples (the rule and solid mask of geometric wetting)
             score_nodes, score_ok = self._geometric_score_nodes(walls, points - walls[:, None, :], self._create_component_solid_mask(BC))
             score_near, far = lin(score_nodes[:, :, 0]), lin(score_nodes[:, :, 1])
             incoming = fluid[lin(walls[:, None, :] + c[None])]  # (n, q): b + c_i is fluid
@@ -2183,26 +2269,27 @@ class Multiphase(LBMBase):
 
             # References: shard-local linear index, or local_size + row of the import table (block per source shard)
             wall_owner = walls[:, 0] // local_nx
-            node_owner = lambda nodes: np.unravel_index(nodes, shape)[0] // local_nx
+            # x is the slowest axis of the linear index: a shard's nodes are one contiguous range of it
+            shard_size = local_nx * int(np.prod(shape[1:]))
+            node_owner = lambda nodes: nodes // shard_size
 
             def local_lin(nodes, device):
-                coordinates = np.stack(np.unravel_index(nodes, shape), axis=-1)
-                coordinates[..., 0] -= device * local_nx
-                return np.ravel_multi_index(tuple(np.moveaxis(coordinates, -1, 0)), local_shape)
+                return nodes - device * shard_size
 
             # Nodes of other shards each shard reads: with populations (samples and shifted samples) or only the density and
             # momentum (the far score points); each block of the import tables holds what one shard sends
             empty = np.zeros(0, np.int64)
             remote = [[empty] * n_devices for _ in range(n_devices)]
             remote_macro = [[empty] * n_devices for _ in range(n_devices)]
-            for d in range(n_devices):
+            for d in range(n_devices if n_devices > 1 else 0):  # one shard reads only its own nodes
                 mine = wall_owner == d
-                full_nodes = [sample[mine][sample_ok[mine]].ravel()]
+                elsewhere = lambda nodes, d=d: nodes[node_owner(nodes) != d]  # the tables hold only other shards' nodes
+                full_nodes = [elsewhere(sample[mine][sample_ok[mine]].ravel())]
                 for i in directions:
                     sel = wall_owner[direction_rows[i]] == d
-                    full_nodes.append(shifted[i][sel][shifted_ok[i][sel]].ravel())
+                    full_nodes.append(elsewhere(shifted[i][sel][shifted_ok[i][sel]].ravel()))
                 full_nodes = np.unique(np.concatenate(full_nodes))
-                macro_nodes = np.setdiff1d(np.unique(np.concatenate([score_near[mine].ravel(), far[mine].ravel()])), full_nodes)
+                macro_nodes = np.setdiff1d(np.unique(elsewhere(np.concatenate([score_near[mine].ravel(), far[mine].ravel()]))), full_nodes)
                 for nodes, table in ((full_nodes, remote), (macro_nodes, remote_macro)):
                     owners = node_owner(nodes)
                     for e in range(n_devices):
@@ -2256,31 +2343,8 @@ class Multiphase(LBMBase):
             wall_sample = np.full((n_devices, n_wall, K), sentinel, dtype=np.int32)
             wall_score = np.full((n_devices, n_wall, K, 2), sentinel, dtype=np.int32)
             wall_slot = np.full(n, n_wall - 1, dtype=np.int64)
-            # Row of each wall node in the chosen samples of geometric wetting on its shard (the device data of every boundary,
-            # concatenated; within one, the wall rows of a shard come first, in order, see _device_geometric_wetting_data)
-            wall_choice = np.zeros((n_devices, n_wall), dtype=np.int32)
-            choice_row = np.zeros(n, dtype=np.int64)
-            row_offset, start = 0, 0
-            kept_position = np.cumsum(keep) - 1
-            orders = self._geometric_wetting_orders[component] if self._geometric_wetting_halos[component] is not None else None
-            for j, (indices, _, _) in enumerate(samples):
-                count = len(indices)
-                keep_j = keep[start : start + count]
-                if orders is not None:
-                    owner_j = np.asarray(indices)[:, 0] // local_nx
-                    position = np.zeros(count, dtype=np.int64)
-                    for d in range(n_devices):
-                        order = orders[j][d]
-                        rank = np.full(int(order.max(initial=-1)) + 2, -1, dtype=np.int64)
-                        rank[order[order >= 0]] = np.flatnonzero(order >= 0)
-                        mine_j = np.flatnonzero(owner_j == d)
-                        position[mine_j] = rank[mine_j]
-                    choice_row[kept_position[start : start + count][keep_j]] = row_offset + position[keep_j]
-                    row_offset += len(orders[j][0])
-                start += count
             for d, rows in enumerate(per_device):
                 wall_slot[rows] = np.arange(len(rows))
-                wall_choice[d, : len(rows)] = choice_row[rows]
                 local = walls[rows].copy()
                 local[:, 0] -= d * local_nx
                 wall_lin[d, : len(rows)] = np.ravel_multi_index(tuple(local.T), local_shape)
@@ -2312,10 +2376,9 @@ class Multiphase(LBMBase):
             arrays = {
                 "export": self._distribute_local(export, jnp.int32),
                 "export_macro": self._distribute_local(export_macro, jnp.int32),
-                "wall_choice": self._distribute_local(wall_choice, jnp.int32),
-                "fluid": self.geometric_fluid_mask[component],
                 "wall_select_max": self._distribute_local(wall_select_max, jnp.bool_),
                 "wall_sample_ok": self._distribute_local(wall_sample_ok, jnp.bool_),
+                "wall_has_sample": self._distribute_local(np.any(wall_sample_ok, axis=-1), jnp.bool_),
                 "wall_sample": self._distribute_local(wall_sample, jnp.int32),
                 "wall_score": self._distribute_local(wall_score, jnp.int32),
                 "direction_slots": direction_slots,
@@ -2329,7 +2392,7 @@ class Multiphase(LBMBase):
             result.append((arrays, tuple(directions)))
         return result
 
-    def _geometric_wall_correction_m(self, fields, macroscopic, arrays, chosen=None, directions=()):
+    def _geometric_wall_correction_m(self, fields, macroscopic, arrays, directions=()):
         """
         Shard-local bounce-back correction of geometric wetting (see _create_geometric_wall_correction_data).
 
@@ -2375,26 +2438,13 @@ class Multiphase(LBMBase):
         ok = arrays["wall_sample_ok"][0]
         n_wall, K = ok.shape
         score_refs = arrays["wall_score"][0]  # (n, K, 2): nearest node and the node twice as far, per sample
-        if chosen is None:
-            # Uniform-phase test as in geometric wetting (_geometric_wetting_rows), on the samples' nearest nodes
-            near = fetch_macro(score_refs[..., 0])[..., 0]  # (n, K)
-            fluid, density = arrays["fluid"].reshape(-1), macro[:, 0]  # the mask is a sharded field (no device axis)
-            rho_range = jax.lax.pmax(jnp.max(jnp.where(fluid, density, -jnp.inf)), "x") - jax.lax.pmin(
-                jnp.min(jnp.where(fluid, density, jnp.inf)), "x"
-            )
-            spread = jnp.max(jnp.where(ok, near, -jnp.inf), axis=1) - jnp.min(jnp.where(ok, near, jnp.inf), axis=1)
-            active = spread > self._GEOMETRIC_WETTING_ACTIVITY * rho_range
-        else:
-            # The uniform-phase test geometric wetting made (its shard-local rows of these wall nodes)
-            active = chosen[0][arrays["wall_choice"][0]] >= 0
-        # Near interfaces, the sample on the iso-surface of the wall node: the largest (theta <= 90) or smallest density
-        # summed at its nearest node and at the node twice as far along the characteristic (robust to the density
-        # overshoot next to an interface). Out-of-range references elsewhere: no reads
-        values = fetch_macro(jnp.where(active[:, None, None], score_refs, sentinel))[..., 0]
+        # The sample on the iso-surface of the wall node: the largest (theta <= 90) or smallest density summed at its nearest
+        # node and at the node twice as far along the characteristic (robust to the density overshoot next to an interface)
+        values = fetch_macro(score_refs)[..., 0]
         score = jnp.sum(values, axis=-1)
         score = jnp.where(arrays["wall_select_max"][0][:, None], score, -score)
-        chosen = jnp.where(active, self._best_sample(jnp.where(ok, score, -jnp.inf)), -1)
-        # Wall nodes in a uniform phase (chosen -1) get no correction: their references are out of range (no memory read)
+        chosen = jnp.where(arrays["wall_has_sample"][0], self._best_sample(jnp.where(ok, score, -jnp.inf)), -1)
+        # Wall nodes without a fluid sample (chosen -1) get no correction: their references are out of range (no memory read)
         chosen_sample = self._pick_sample(arrays["wall_sample"][0], chosen, fill=sentinel)
         sample_macro = fetch_macro(chosen_sample)  # (n, dim + 1), shared by the directions
 
@@ -2421,8 +2471,7 @@ class Multiphase(LBMBase):
         return tuple(fields)
 
     def _build_geometric_wall_correction_kernels(self):
-        """shard_map'd kernels of the bounce-back correction per corrected component, (choosing the samples itself, with the
-        samples geometric wetting chose), None otherwise."""
+        """shard_map'd kernel of the bounce-back correction per corrected component, None otherwise."""
         spec = PartitionSpec("x")
         kernels = []
         for data in self.geometric_wall_correction_data:
@@ -2430,20 +2479,14 @@ class Multiphase(LBMBase):
                 kernels.append(None)
                 continue
             function = partial(self._geometric_wall_correction_m, directions=data[1])
-            kernels.append((
-                shard_map(function, mesh=self.mesh, in_specs=(spec, spec, spec), out_specs=spec, check_vma=False),
-                shard_map(function, mesh=self.mesh, in_specs=(spec, spec, spec, spec), out_specs=spec, check_vma=False),
-            ))
+            kernels.append(shard_map(function, mesh=self.mesh, in_specs=(spec, spec, spec), out_specs=spec, check_vma=False))
         return kernels
 
-    def _apply_geometric_wall_correction(self, component, macroscopic, choices, target, previous):
+    def _apply_geometric_wall_correction(self, component, macroscopic, target, previous):
         """Post-collision hook of _prepare_streaming: the bounce-back correction of one component (see
-        _geometric_wall_correction_m), with the samples geometric wetting chose (halo form) when it ran."""
+        _geometric_wall_correction_m)."""
         arrays = self.geometric_wall_correction_data[component][0]
-        use_choices = choices is not None and self._geometric_wetting_halos[component] is not None
-        chosen = jnp.concatenate(choices, axis=1) if use_choices else None
-        kernel = self._geometric_wall_correction_kernels[component][1 if use_choices else 0]
-        fields = kernel(tuple(target.fields), macroscopic, arrays) if chosen is None else kernel(tuple(target.fields), macroscopic, arrays, chosen)
+        fields = self._geometric_wall_correction_kernels[component](tuple(target.fields), macroscopic, arrays)
         return PopulationState(fields, target.lo, target.hi)
 
     def _wetting_parameter_at_indices(self, value, indices):
@@ -2657,21 +2700,13 @@ class Multiphase(LBMBase):
                 )
             ]
         elif self.wetting_formulation == "geometric":
-            # One kernel per component (see _geometric_wetting_m); the chosen samples go to the bounce-back correction
-            result, choices = [], []
-            for rho, fluid_mask, component_data, kernel in zip(
-                rho_tree, self.geometric_fluid_mask, self.geometric_wetting_data, self.local_geometric_wetting, strict=True
-            ):
-                if kernel is None:
-                    result.append(rho)
-                    choices.append(None)
-                    continue
-                rho, chosen = kernel(rho, fluid_mask, component_data)
-                result.append(rho)
-                choices.append(chosen)
-            if self._wetting_choice_export is not None:
-                self._wetting_choice_export.append(choices)
-            return result
+            # One kernel per component (see _geometric_wetting_m)
+            return [
+                rho if kernel is None else kernel(rho, fluid_mask, component_data)
+                for rho, fluid_mask, component_data, kernel in zip(
+                    rho_tree, self.geometric_fluid_mask, self.geometric_wetting_data, self.local_geometric_wetting, strict=True
+                )
+            ]
 
         return rho_tree
 
@@ -3082,14 +3117,11 @@ class Multiphase(LBMBase):
             # Traced inline (not as its own jit), so that the fields it exports belong to this trace
             collision = partial(type(self).collision.__wrapped__, self)
         self._wall_correction_export = [] if corrected else None
-        self._wetting_choice_export = [] if corrected else None
         try:
             f_postcollision_tree = collision(f_poststreaming_tree, T=T)
-            exported, exported_choices = self._wall_correction_export, self._wetting_choice_export
+            exported = self._wall_correction_export
         finally:
-            self._wall_correction_export = self._wetting_choice_export = None
-        # The characteristic samples geometric wetting chose this step (None per component where the correction chooses)
-        choices = exported_choices[-1] if exported_choices else [None] * self.n_components
+            self._wall_correction_export = None
         f_postcollision_tree = self.post_collision(f_postcollision_tree, f_poststreaming_tree, timestep)
         macroscopic = [None] * self.n_components
         if corrected:
@@ -3111,9 +3143,7 @@ class Multiphase(LBMBase):
                 state,
                 timestep,
                 bc_data,
-                postcollision_hook=None
-                if data is None
-                else partial(self._apply_geometric_wall_correction, component, macroscopic[component], choices[component]),
+                postcollision_hook=None if data is None else partial(self._apply_geometric_wall_correction, component, macroscopic[component]),
             )
             for component, (f_postcollision, state, bc_data, data) in enumerate(
                 zip(f_postcollision_tree, state_tree, self.streaming_bc_data, correction, strict=True)

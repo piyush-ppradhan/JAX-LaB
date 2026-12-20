@@ -242,8 +242,7 @@ def test_local_improved_wetting_matches_reference_for_multiple_components():
 
 def _reference_geometric_wetting(rho, component_data, fluid_mask):
     """Each wall node takes the extremum (largest for theta <= 90) of its characteristic samples: the samples compared by
-    multilinear interpolation, the extremal one interpolated with the data's stencil. In a uniform phase (the samples'
-    nearest-node densities agree within the activity fraction of the fluid range) the extremal nearest-node density."""
+    multilinear interpolation, the extremal one interpolated with the data's stencil."""
     rho = rho.copy()
     rho_min = np.min(rho[fluid_mask])
     rho_max = np.max(rho[fluid_mask])
@@ -251,18 +250,10 @@ def _reference_geometric_wetting(rho, component_data, fluid_mask):
     for data in component_data:
         point_data = data["points"] if rho.ndim == 4 else (data["point_1"], data["point_2"])
         sign = np.where(np.asarray(data["theta"]).reshape(-1) <= np.pi / 2, 1.0, -1.0)[:, None]
-        near = rho[tuple(np.moveaxis(np.asarray(data["score_nodes"])[:, :, 0], -1, 0))][..., 0]  # (n, K)
-        ok = np.asarray(data["score_ok"])
-        spread = np.max(np.where(ok, near, -np.inf), axis=1) - np.min(np.where(ok, near, np.inf), axis=1)
-        active = spread > MultiphaseBGK._GEOMETRIC_WETTING_ACTIVITY * (rho_max - rho_min)
         linear = np.sum(np.asarray(data["linear_weights"]) * rho[tuple(np.moveaxis(np.asarray(data["linear_nodes"]), -1, 0))][..., 0], axis=-1)
         chosen = np.argmax(np.where(data["linear_ok"], sign * linear, -np.inf), axis=1)
-        uniform = np.max(np.where(ok, sign * near, -np.inf), axis=1) * sign[:, 0]
         values = []
         for row, k in enumerate(chosen):
-            if not active[row]:
-                values.append([uniform[row]])
-                continue
             indices, weights = point_data[k]
             values.append(np.sum(weights[row][:, None] * rho[tuple(indices[row].T)], axis=0))
         walls.append((data["indices"], np.clip(np.array(values), rho_min, rho_max)))
@@ -443,7 +434,7 @@ def test_local_geometric_wetting_matches_global_reference(domain, lattice_class,
             assert set(data) == ({"interior"} if form == "global" else {"interior", "edge"})
             for block in data.values():
                 assert block["wall_lin"].dtype == jnp.int32 and block["stencil_lin"].dtype == jnp.int32
-                assert block["near_lin"].dtype == jnp.int32 and block["linear_lin"].dtype == jnp.int32 and block["select_max"].dtype == jnp.bool_
+                assert block["linear_lin"].dtype == jnp.int32 and block["select_max"].dtype == jnp.bool_
     for actual, expected in zip(actual_tree, expected_tree, strict=True):
         # The kernel builds the interpolation weights in float32, the reference in float64
         assert np.max(np.abs(np.asarray(actual) - expected)) < 5e-6
